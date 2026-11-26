@@ -137,9 +137,10 @@ def _extend_timed_out_phase(state: RunState, seconds: float) -> dict[str, Any]:
     old_wall = state.max_wall_clock
     if state.max_wall_clock and state.max_wall_clock > 0:
         state.max_wall_clock += seconds
-    state.phase_status = "running"
+    now = time.time()
+    state.mark_phase(state.phase_id, "running", started_at=now)
     state.phase_timeout_reason = None
-    state.phase_started_ts = time.time()
+    state.phase_started_ts = now
     return {
         "phase": state.phase_id,
         "extend_seconds": round(seconds, 3),
@@ -221,6 +222,12 @@ class Engine:
         acquire_run_lock(paths, run_id)
         events = EventLog(paths.events)
         initial_phase = cfg.phases[0].id if cfg.phases else None
+        phase_now = time.time() if initial_phase else None
+        phase_statuses = {phase.id: "pending" for phase in cfg.phases}
+        phase_started_at: dict[str, float] = {}
+        if initial_phase and phase_now is not None:
+            phase_statuses[initial_phase] = "running"
+            phase_started_at[initial_phase] = phase_now
         state = RunState(
             run_id=run_id,
             repo=str(self.repo),
@@ -236,8 +243,11 @@ class Engine:
             constraints=[t.to_dict() for t in cfg.constraints],
             phases=[phase.to_dict() for phase in cfg.phases],
             phase_id=initial_phase,
-            phase_started_ts=time.time() if initial_phase else None,
+            phase_started_ts=phase_now,
             phase_status="running" if initial_phase else None,
+            phase_statuses=phase_statuses,
+            phase_started_at=phase_started_at,
+            phase_completed_at={},
             phase_timeout_reason=None,
             adapter=cfg.adapter_name,
             model=cfg.model,
@@ -376,14 +386,16 @@ class Engine:
                 engine._verify_cache = {}
 
         previous_status = state.status
+        resume_now = time.time()
         if state.phase_id and state.phase_started_ts:
             state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
                 state.phase_id, 0.0
-            ) + max(0.0, time.time() - state.phase_started_ts)
-            state.phase_started_ts = time.time()
+            ) + max(0.0, resume_now - state.phase_started_ts)
+            state.phase_started_ts = resume_now
+            state.mark_phase(state.phase_id, "running", started_at=resume_now)
         state.generation += 1
         state.elapsed_offset += state.elapsed
-        state.started_ts = time.time()
+        state.started_ts = resume_now
         state.ended_ts = None
         state.status = "running"
         state.diagnosis = None
@@ -1164,6 +1176,22 @@ class Engine:
                 unfinished.append(constraint.id)
         return unfinished
 
+    def _phase_has_unfinished_tasks(self, phase_id: str) -> bool:
+        """Read the durable ledger instead of trusting an in-memory diagnosis."""
+        if self.paths is None:
+            return True
+        ledger = read_json(self.paths.ledger) if self.paths.ledger.exists() else {}
+        records = ledger.get("tasks", {})
+        task_ids = [
+            task.id
+            for task in [*self.config.tasks, *self.config.constraints]
+            if task.phase == phase_id
+        ]
+        return any(
+            records.get(task_id, {}).get("status") != "done"
+            for task_id in task_ids
+        )
+
     def _check_phase_budget(self, obs: Observation) -> tuple[str | None, bool]:
         """Check the active phase at a turn boundary.
 
@@ -1197,7 +1225,7 @@ class Engine:
             )
             state.phase_elapsed[phase_id] = elapsed
             state.phase_started_ts = None
-            state.phase_status = "timeout"
+            state.mark_phase(phase_id, "timeout")
             state.phase_timeout_reason = reason
             state.save(self.paths.state)
             self.events.append(
@@ -1220,7 +1248,7 @@ class Engine:
                 f"{remaining:.0f}s left. Finish this phase's tasks; "
                 "do not start the next phase."
             )
-            state.phase_status = "running"
+            state.mark_phase(phase_id, "running")
             state.save(self.paths.state)
             self.events.append(
                 "budget_warning",
@@ -1240,23 +1268,49 @@ class Engine:
             return
         current = self._current_phase_id()
         if current == state.phase_id:
-            if current and state.phase_status is None:
-                state.phase_status = "running"
+            if not current:
+                return
+            changed = False
+            status = state.phase_status_for(current)
+            if status == "pending":
+                now = time.time()
+                started = (
+                    state.phase_started_ts
+                    if state.phase_started_ts is not None
+                    else now
+                )
+                state.mark_phase(current, "running", started_at=started)
+                state.phase_started_ts = started
+                status = "running"
+                changed = True
+            elif status == "running" and state.phase_started_ts is None:
+                now = time.time()
+                state.phase_started_ts = now
+                state.phase_started_at.setdefault(current, now)
+                changed = True
+            if state.phase_status != status:
+                state.phase_status = status
+                changed = True
+            if changed:
                 state.save(self.paths.state)
             return
         now = time.time()
-        if state.phase_id and state.phase_started_ts is not None:
-            state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
-                state.phase_id, 0.0
-            ) + max(0.0, now - state.phase_started_ts)
-        if state.phase_id and state.phase_status != "timeout":
-            state.phase_status = "completed"
+        old = state.phase_id
+        if old:
+            if state.phase_started_ts is not None:
+                state.phase_elapsed[old] = state.phase_elapsed.get(
+                    old, 0.0
+                ) + max(0.0, now - state.phase_started_ts)
+            if state.phase_status_for(old) != "timeout":
+                state.mark_phase(old, "completed", completed_at=now)
         state.phase_id = current
         state.phase_started_ts = now if current else None
-        state.phase_status = "running" if current else None
-        state.phase_timeout_reason = None
         if current:
+            state.mark_phase(current, "running", started_at=now)
+            state.phase_timeout_reason = None
             self._phase_warned.discard(current)
+        else:
+            state.phase_status = None
         state.save(self.paths.state)
 
     def _message_for(self, task_id: str) -> str:
@@ -1292,12 +1346,18 @@ class Engine:
                 state.phase_id, 0.0
             ) + max(0.0, state.ended_ts - state.phase_started_ts)
             state.phase_started_ts = None
-        if (
-            state.phase_id
-            and state.phase_status != "timeout"
-            and diag is Diagnosis.DONE
-        ):
-            state.phase_status = "completed"
+        if state.phase_id:
+            phase_status = state.phase_status_for(state.phase_id)
+            if (
+                diag is Diagnosis.DONE
+                and phase_status != "timeout"
+                and not self._phase_has_unfinished_tasks(state.phase_id)
+            ):
+                state.mark_phase(
+                    state.phase_id, "completed", completed_at=state.ended_ts
+                )
+            elif phase_status:
+                state.phase_status = phase_status
         state.save(self.paths.state)
 
         ledger = read_json(self.paths.ledger)
