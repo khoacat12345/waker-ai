@@ -26,6 +26,14 @@ def events(repo: Path, run_id: str) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def phase_events(repo: Path, run_id: str) -> list[dict]:
+    return [
+        record
+        for record in events(repo, run_id)
+        if record.get("t") in {"phase_started", "phase_completed"}
+    ]
+
+
 def config(repo: Path, tasks: list[Task], mode: str, **kwargs) -> EngineConfig:
     defaults = dict(
         max_kicks=3,
@@ -189,6 +197,32 @@ def test_finish_done_requires_current_phase_tasks_to_be_done(repo: Path, tasks: 
     assert "P2" not in saved.phase_completed_at
 
 
+def test_phase_lifecycle_events_are_ordered_and_unique(repo: Path, tasks: list[Task]):
+    tasks[0].phase = "P1"
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "2h")]
+
+    result = Engine(config(repo, tasks, "lazy", phases=phases)).run()
+
+    assert result.diagnosis is Diagnosis.DONE
+    phase_log = phase_events(repo, result.run_id)
+    assert [(record["t"], record["phase"]) for record in phase_log] == [
+        ("phase_started", "P1"),
+        ("phase_completed", "P1"),
+        ("phase_started", "P2"),
+        ("phase_completed", "P2"),
+    ]
+    assert all("at" in record for record in phase_log)
+    started = [record for record in phase_log if record["t"] == "phase_started"]
+    assert started[0]["budget"] == 3600
+    assert started[1]["budget"] == 7200
+    completed = [record for record in phase_log if record["t"] == "phase_completed"]
+    assert completed[0]["tasks"] == ["T1"]
+    assert completed[1]["tasks"] == ["T2"]
+    assert all(record["elapsed"] >= 0 for record in completed)
+    assert phase_log.index(completed[0]) < phase_log.index(started[1])
+
+
 def test_phase_budget_timeout_stops_before_next_phase(repo: Path, tasks: list[Task]):
     for task in tasks:
         task.phase = "P1"
@@ -214,6 +248,11 @@ def test_phase_budget_timeout_stops_before_next_phase(repo: Path, tasks: list[Ta
     )
     assert timeout_event["phase"] == "P1"
     assert "T2" in timeout_event["unfinished"]
+    phase_log = phase_events(repo, result.run_id)
+    assert [(record["t"], record["phase"]) for record in phase_log] == [
+        ("phase_started", "P1"),
+    ]
+    assert not any(record["t"] == "phase_completed" for record in phase_log)
     assert not any(
         record.get("t") == "turn_start" and record.get("kick") == 1
         for record in events(repo, result.run_id)
@@ -280,6 +319,19 @@ def test_resume_extend_reopens_timed_out_phase(repo: Path, tasks: list[Task]):
     assert extended["phase"] == "P1"
     assert extended["extend_seconds"] == 10
     assert extended["approved_by"] == "user"
+    phase_log = phase_events(repo, first.run_id)
+    p1_started = [
+        record
+        for record in phase_log
+        if record["t"] == "phase_started" and record["phase"] == "P1"
+    ]
+    p1_completed = [
+        record
+        for record in phase_log
+        if record["t"] == "phase_completed" and record["phase"] == "P1"
+    ]
+    assert len(p1_started) == 1
+    assert len(p1_completed) == 1
 
 
 def test_turn_timeout_is_reported_as_timeout(repo: Path, tasks: list[Task]):

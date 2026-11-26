@@ -292,6 +292,14 @@ class Engine:
                 "freeze_after": cfg.freeze_after,
             },
         )
+        if initial_phase:
+            budget = self._phase_budget_seconds(initial_phase)
+            events.append(
+                "phase_started",
+                phase=initial_phase,
+                budget=round(budget, 3) if budget is not None else None,
+                at=utcnow(),
+            )
 
         if cfg.test_command:
             baseline_test = evidence.run_command(
@@ -1192,6 +1200,51 @@ class Engine:
             for task_id in task_ids
         )
 
+    def _phase_budget_seconds(self, phase_id: str) -> float | None:
+        spec = self._phase_spec(phase_id)
+        if spec is None:
+            return None
+        try:
+            return spec.budget_seconds
+        except (TypeError, ValueError):
+            return None
+
+    def _phase_done_ids(self, phase_id: str) -> list[str]:
+        """Task/constraint IDs already done in the durable ledger."""
+        if self.paths is None:
+            return []
+        ledger = read_json(self.paths.ledger) if self.paths.ledger.exists() else {}
+        records = ledger.get("tasks", {})
+        return [
+            task.id
+            for task in [*self.config.tasks, *self.config.constraints]
+            if task.phase == phase_id
+            and records.get(task.id, {}).get("status") == "done"
+        ]
+
+    def _emit_phase_started(self, phase_id: str) -> None:
+        if self.events is None:
+            return
+        budget = self._phase_budget_seconds(phase_id)
+        self.events.append(
+            "phase_started",
+            phase=phase_id,
+            budget=round(budget, 3) if budget is not None else None,
+            at=utcnow(),
+        )
+
+    def _emit_phase_completed(self, phase_id: str) -> None:
+        if self.events is None or self.state is None:
+            return
+        elapsed = float(self.state.phase_elapsed.get(phase_id, 0.0))
+        self.events.append(
+            "phase_completed",
+            phase=phase_id,
+            elapsed=round(max(0.0, elapsed), 2),
+            tasks=self._phase_done_ids(phase_id),
+            at=utcnow(),
+        )
+
     def _check_phase_budget(self, obs: Observation) -> tuple[str | None, bool]:
         """Check the active phase at a turn boundary.
 
@@ -1283,6 +1336,7 @@ class Engine:
                 state.phase_started_ts = started
                 status = "running"
                 changed = True
+                self._emit_phase_started(current)
             elif status == "running" and state.phase_started_ts is None:
                 now = time.time()
                 state.phase_started_ts = now
@@ -1296,13 +1350,16 @@ class Engine:
             return
         now = time.time()
         old = state.phase_id
+        old_completed = False
         if old:
             if state.phase_started_ts is not None:
                 state.phase_elapsed[old] = state.phase_elapsed.get(
                     old, 0.0
                 ) + max(0.0, now - state.phase_started_ts)
-            if state.phase_status_for(old) != "timeout":
+            old_status = state.phase_status_for(old)
+            if old_status not in {"timeout", "completed"}:
                 state.mark_phase(old, "completed", completed_at=now)
+                old_completed = True
         state.phase_id = current
         state.phase_started_ts = now if current else None
         if current:
@@ -1311,6 +1368,10 @@ class Engine:
             self._phase_warned.discard(current)
         else:
             state.phase_status = None
+        if old_completed:
+            self._emit_phase_completed(old)
+        if current:
+            self._emit_phase_started(current)
         state.save(self.paths.state)
 
     def _message_for(self, task_id: str) -> str:
@@ -1346,18 +1407,23 @@ class Engine:
                 state.phase_id, 0.0
             ) + max(0.0, state.ended_ts - state.phase_started_ts)
             state.phase_started_ts = None
+        completed_now = False
         if state.phase_id:
             phase_status = state.phase_status_for(state.phase_id)
             if (
                 diag is Diagnosis.DONE
                 and phase_status != "timeout"
+                and phase_status != "completed"
                 and not self._phase_has_unfinished_tasks(state.phase_id)
             ):
                 state.mark_phase(
                     state.phase_id, "completed", completed_at=state.ended_ts
                 )
+                completed_now = True
             elif phase_status:
                 state.phase_status = phase_status
+        if completed_now:
+            self._emit_phase_completed(state.phase_id)
         state.save(self.paths.state)
 
         ledger = read_json(self.paths.ledger)
