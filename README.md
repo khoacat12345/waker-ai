@@ -111,10 +111,26 @@ waker start --detach --tasks .waker/tasks.yaml \
   --adapter opencode --model <provider/model> --test "pytest tests/ -q"
 
 waker status --repo .
-waker watch --repo .
+waker watch --repo . --run <run_id>
 waker dashboard --repo . --open
 waker stop --repo .
 ```
+
+### How to see it live
+
+```powershell
+# Watch the current run in this terminal
+waker watch --repo . --run <run_id>
+
+# Windows: separate terminal window (waits for Enter before closing)
+waker watch --repo . --run <run_id> --window
+
+# SSH / chatbox / no GUI fallback
+waker watch --repo . --run <run_id> --mini
+```
+
+`--window` is Windows-only. If it cannot open, use `--mini`; do not start a
+second run just to view progress.
 
 Install the chatbox skill:
 

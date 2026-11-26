@@ -19,7 +19,28 @@ def test_install_skill_for_each_provider(tmp_path: Path):
         text = target.read_text(encoding="utf-8")
         assert "waker" in text.lower()
         assert "waker watch" in text
-        assert "Running in the background" in text
+        assert "--window" in text
+        assert "--mini" in text
+        assert "--hold" in text
+
+
+def test_opencode_install_matches_packaged_template(tmp_path: Path):
+    repo = Path(__file__).resolve().parents[1]
+    template = repo / "src" / "waker" / "skill_templates" / "opencode" / "SKILL.md"
+    target = install_skill("opencode", tmp_path)
+    assert target.read_text(encoding="utf-8") == template.read_text(encoding="utf-8")
+
+
+def test_repo_skill_and_opencode_template_stay_synced():
+    repo = Path(__file__).resolve().parents[1]
+    source = repo / ".opencode" / "skills" / "waker" / "SKILL.md"
+    template = repo / "src" / "waker" / "skill_templates" / "opencode" / "SKILL.md"
+    assert source.read_text(encoding="utf-8") == template.read_text(encoding="utf-8")
+    text = source.read_text(encoding="utf-8")
+    assert "## Live UI" in text
+    assert "waker watch --repo . --run <run_id>" in text
+    assert "waker watch --repo . --run <run_id> --window" in text
+    assert "waker watch --repo . --run <run_id> --mini" in text
 
 
 def test_generic_install_is_idempotent(tmp_path: Path):
