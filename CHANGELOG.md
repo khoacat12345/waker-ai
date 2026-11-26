@@ -2,6 +2,48 @@
 
 All notable changes to `waker-ai`.
 
+## v2.3.1 - 2026-11-27
+
+**Phase completion history, lifecycle events, and all-phase visibility.**
+
+### Added
+
+- **Per-phase state history:** `run.json` now keeps `phase_statuses`,
+  `phase_started_at` and `phase_completed_at` for every phase. The active
+  `phase_status` is retained as a compatibility mirror, and old run files are
+  migrated safely.
+- **Phase lifecycle events:** `phase_started` records the budget at each phase
+  entry; `phase_completed` records elapsed time and passed task IDs. A normal
+  handoff emits `phase_completed(P1)` before `phase_started(P2)`. Timeout phases
+  never emit a completion event.
+- **Phase-aware prompts:** initial and wake prompts name the current phase,
+  show its budget and remaining time, list completed phases and pending tasks,
+  and explicitly block next-phase work.
+- **All-phase visibility:** `phase_snapshot` returns every phase with status,
+  elapsed/budget/remaining time and passed/pending tasks (including phase
+  constraints). `waker status --format json` gains a top-level `phases` list;
+  status markdown and `waker report` gain a compact phase table; the Cyber-Deck
+  keeps its phase line and adds a compact `DONE: P1` marker.
+- **Skill and live UI sync:** packaged OpenCode/Claude/Gemini/generic templates
+  now match the repo skill and teach `waker watch --run`, `--window` and
+  `--mini`.
+
+### Fixed
+
+- A completed phase is no longer overwritten by the next phase's `running`
+  status.
+- Phase completion in the UI now includes constraints in the same current-phase
+  calculation as the engine.
+- Legacy runs without phase maps remain readable and render without a fake
+  phase table.
+
+### Verification
+
+- Full pytest suite: **360 passed, 1 skipped** (361 collected); the skip is the
+  opt-in real-OpenCode E2E.
+- `python -m build`: `waker_ai-2.3.1.tar.gz` + wheel.
+- `twine check dist/waker_ai-2.3.1*`: both artifacts PASSED.
+
 ## v2.3.0 — 2026-11-20
 
 **Phase budget enforcement with soft warnings and resumable extensions.**
