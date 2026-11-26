@@ -197,6 +197,31 @@ def test_finish_done_requires_current_phase_tasks_to_be_done(repo: Path, tasks: 
     assert "P2" not in saved.phase_completed_at
 
 
+def test_phase_prompts_include_current_and_completed_context(repo: Path, tasks: list[Task]):
+    tasks[0].phase = "P1"
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "2h")]
+    result = Engine(config(repo, tasks, "lazy", phases=phases)).run()
+
+    assert result.diagnosis is Diagnosis.DONE
+    paths = RunPaths(repo, result.run_id)
+    initial = paths.kick_prompt(0).read_text(encoding="utf-8")
+    wake = paths.kick_prompt(1).read_text(encoding="utf-8")
+
+    assert "CURRENT PHASE: P1 - Core" in initial
+    assert "PHASE BUDGET: 1h" in initial
+    assert "PHASE SCOPE TASKS: T1" in initial
+    assert "Do not start next phase work" in initial
+    assert "- T2:" not in initial
+
+    assert "PHASE: P2 - Docs (running)" in wake
+    assert "COMPLETED PHASES: P1 (T1)" in wake
+    assert "REMAINING:" in wake
+    assert "PENDING IN CURRENT PHASE: T2" in wake
+    assert "Do not start next phase work" in wake
+    assert "- T1:" not in wake
+
+
 def test_phase_lifecycle_events_are_ordered_and_unique(repo: Path, tasks: list[Task]):
     tasks[0].phase = "P1"
     tasks[1].phase = "P2"
@@ -276,7 +301,7 @@ def test_phase_budget_warning_is_emitted_and_injected(repo: Path, tasks: list[Ta
     assert warnings
     assert warnings[0]["phase"] == "P1"
     prompt = RunPaths(repo, result.run_id).kick_prompt(1).read_text(encoding="utf-8")
-    assert "PHASE BUDGET WARNING" in prompt
+    assert prompt.count("PHASE BUDGET WARNING") == 1
 
 
 def test_resume_extend_reopens_timed_out_phase(repo: Path, tasks: list[Task]):

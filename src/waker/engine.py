@@ -316,7 +316,12 @@ class Engine:
             events.append("baseline_test", **baseline_test.to_dict())
 
         initial = injector.build_initial_prompt(
-            cfg.tasks, cfg.constraints, cfg.preferences, cfg.test_command
+            cfg.tasks,
+            cfg.constraints,
+            cfg.preferences,
+            cfg.test_command,
+            phases=cfg.phases,
+            phase_id=initial_phase,
         )
         self._next_prompt = initial
         paths.kick_prompt(0).write_text(initial, encoding="utf-8")
@@ -428,6 +433,7 @@ class Engine:
             state.kicks,
             state.max_kicks,
             notes=["Run resumed after interruption. Continue from what is missing."],
+            **engine._phase_prompt_context(),
         )
         engine.events.append(
             "resume",
@@ -620,6 +626,7 @@ class Engine:
                     notes=notes,
                     hidden_failures=self._hidden_failures,
                     hidden_summary=self._hidden_summary,
+                    **self._phase_prompt_context(),
                 )
                 self.events.append(
                     "kick_requested",
@@ -1208,6 +1215,24 @@ class Engine:
             return spec.budget_seconds
         except (TypeError, ValueError):
             return None
+
+    def _phase_prompt_context(self, state: RunState | None = None) -> dict[str, Any]:
+        """Facts for injector; empty for legacy runs without an active phase."""
+        state = state or self.state
+        if not self.config.phases or state is None or not state.phase_id:
+            return {}
+        phase_id = state.phase_id
+        budget = self._phase_budget_seconds(phase_id)
+        elapsed = state.phase_elapsed_for(phase_id)
+        remaining = max(0.0, budget - elapsed) if budget is not None else None
+        return {
+            "phases": self.config.phases,
+            "phase_id": phase_id,
+            "phase_status": state.phase_status_for(phase_id),
+            "phase_elapsed": elapsed,
+            "phase_remaining": remaining,
+            "phase_statuses": dict(state.phase_statuses),
+        }
 
     def _phase_done_ids(self, phase_id: str) -> list[str]:
         """Task/constraint IDs already done in the durable ledger."""
