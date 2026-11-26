@@ -221,6 +221,76 @@ def test_status_json_after_run(repo: Path, tasks: list[Task], capsys):
     out = capsys.readouterr().out
     assert result.run_id in out
     assert '"DONE"' in out or "DONE" in out
+    assert json.loads(out)["phases"] == []
+
+
+def test_status_json_exposes_all_phases(tmp_path: Path, capsys):
+    from waker.state import RunPaths, RunState
+
+    paths = RunPaths(tmp_path, "phase-run")
+    paths.root.mkdir(parents=True)
+    state = RunState(
+        run_id="phase-run",
+        repo=str(tmp_path),
+        prompt="",
+        agent_command="true",
+        test_command=None,
+        baseline_commit="",
+        baseline_test_hash="",
+        test_globs=[],
+        started_at="now",
+        tasks=[
+            Task(
+                id="T1",
+                desc="auth",
+                scope=["src/auth/**"],
+                verify="true",
+                phase="P1",
+            ).to_dict(),
+            Task(
+                id="T2",
+                desc="pay",
+                scope=["src/pay/**"],
+                verify="true",
+                phase="P2",
+            ).to_dict(),
+        ],
+        session_id="ses_phase",
+        phases=[
+            {"id": "P1", "name": "Core", "budget": "1h"},
+            {"id": "P2", "name": "Docs", "budget": "2h"},
+        ],
+        phase_id="P2",
+        phase_status="running",
+        phase_statuses={"P1": "completed", "P2": "running"},
+        phase_elapsed={"P2": 12},
+    )
+    state.save(paths.state)
+    paths.ledger.write_text(
+        json.dumps(
+            {
+                "tasks": {
+                    "T1": {"status": "done"},
+                    "T2": {"status": "pending"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code = main(
+        ["status", "--repo", str(tmp_path), "--run", "phase-run", "--format", "json"]
+    )
+
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [phase["id"] for phase in payload["phases"]] == ["P1", "P2"]
+    assert [phase["status"] for phase in payload["phases"]] == [
+        "completed",
+        "running",
+    ]
+    assert payload["phase"]["id"] == "P2"
+    assert payload["phases"][1]["pending"] == ["T2"]
 
 
 def test_report_command(repo: Path, tasks: list[Task], capsys):

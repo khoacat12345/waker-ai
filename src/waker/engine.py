@@ -1463,6 +1463,13 @@ class Engine:
                 continue
             if record.get("t") == "diagnose":
                 report += f"- kick {record.get('kick')}: **{record.get('label')}**\n"
+            elif record.get("t") == "phase_started":
+                report += f"- phase {record.get('phase')}: started\n"
+            elif record.get("t") == "phase_completed":
+                report += (
+                    f"- phase {record.get('phase')}: completed "
+                    f"({record.get('elapsed', 0)}s)\n"
+                )
         report += f"\n_Recorded at {utcnow()}_\n"
         self.paths.report.write_text(report, encoding="utf-8", errors="replace")
         release_run_lock(self.paths)

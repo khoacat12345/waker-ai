@@ -219,6 +219,7 @@ class WakerViewModel:
     phase_status: str = ""
     phase_remaining: float | None = None
     phase_timeout_reason: str = ""
+    phase_completed: list[str] = field(default_factory=list)
 
     @property
     def done(self) -> int:
@@ -381,63 +382,32 @@ class WakerViewModel:
         agent = _agent_label(state)
         goal = _goal(state, task_objects)
 
-        phase_specs: list[PhaseSpec] = []
-        for item in getattr(state, "phases", []) or []:
-            if isinstance(item, dict):
-                try:
-                    phase_specs.append(PhaseSpec.from_dict(item))
-                except (TypeError, ValueError):
-                    continue
+        phase = phase_snapshot(state, ledger)
         phase_id: str | None = None
         phase_name = ""
         phase_index = 0
+        phase_total = 0
         phase_budget: float | None = None
         phase_elapsed = 0.0
         phase_status = ""
         phase_remaining: float | None = None
         phase_timeout_reason = ""
-        if phase_specs:
-            records = ledger.get("tasks", {})
-            for spec in phase_specs:
-                task_ids = [task.id for task in task_objects if task.phase == spec.id]
-                if task_ids and any(
-                    records.get(task_id, {}).get("status") != "done"
-                    for task_id in task_ids
-                ):
-                    phase_id = spec.id
-                    break
-            if phase_id is None:
-                phase_id = phase_specs[-1].id
-            selected = next(
-                (spec for spec in phase_specs if spec.id == phase_id),
-                phase_specs[-1],
-            )
-            phase_name = selected.name or selected.id
-            phase_index = phase_specs.index(selected) + 1
-            phase_status = str(getattr(state, "phase_status", "") or "")
-            if not phase_status:
-                phase_status = "running" if state.status == "running" else "completed"
-            phase_timeout_reason = str(getattr(state, "phase_timeout_reason", "") or "")
-            try:
-                phase_budget = selected.budget_seconds
-            except ValueError:
-                phase_budget = None
-            accumulated = getattr(state, "phase_elapsed", {}) or {}
-            phase_elapsed = float(accumulated.get(phase_id, 0.0))
-            if (
-                state.status == "running"
-                and state.phase_id == phase_id
-                and state.phase_started_ts is not None
-            ):
-                phase_elapsed += max(0.0, time.time() - state.phase_started_ts)
-            elif (
-                len(phase_specs) == 1
-                and state.phase_id is None
-                and phase_elapsed == 0
-            ):
-                phase_elapsed = state.elapsed
-            if phase_budget is not None:
-                phase_remaining = max(0.0, phase_budget - phase_elapsed)
+        phase_completed: list[str] = []
+        if phase:
+            phase_id = str(phase["id"])
+            phase_name = str(phase["name"])
+            phase_index = int(phase["index"])
+            phase_total = int(phase["total"])
+            phase_budget = phase["budget"]
+            phase_elapsed = float(phase["elapsed"])
+            phase_status = str(phase["status"])
+            phase_remaining = phase["remaining"]
+            phase_timeout_reason = str(phase["timeout_reason"])
+            phase_completed = [
+                str(item["id"])
+                for item in phase["phases"]
+                if item["status"] == "completed"
+            ]
 
         return cls(
             state=state,
@@ -456,12 +426,13 @@ class WakerViewModel:
             phase_id=phase_id,
             phase_name=phase_name,
             phase_index=phase_index,
-            phase_total=len(phase_specs),
+            phase_total=phase_total,
             phase_elapsed=phase_elapsed,
             phase_budget=phase_budget,
             phase_status=phase_status,
             phase_remaining=phase_remaining,
             phase_timeout_reason=phase_timeout_reason,
+            phase_completed=phase_completed,
         )
 
 
@@ -623,8 +594,20 @@ def fmt_clock(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{sec:02d}"
 
 
+def _all_task_objects(state: RunState) -> list[Task]:
+    """Work tasks plus constraints, which also live in ledger phases."""
+    tasks = state.task_objects()
+    for item in getattr(state, "constraints", []) or []:
+        if isinstance(item, dict):
+            try:
+                tasks.append(Task.from_dict(item))
+            except (TypeError, ValueError):
+                continue
+    return tasks
+
+
 def phase_snapshot(state: RunState, ledger: dict[str, Any]) -> dict[str, Any] | None:
-    """Return current phase truth for report/status/UI consumers."""
+    """Return all-phase truth for report/status/UI consumers."""
     specs: list[PhaseSpec] = []
     for item in getattr(state, "phases", []) or []:
         if isinstance(item, dict):
@@ -634,8 +617,12 @@ def phase_snapshot(state: RunState, ledger: dict[str, Any]) -> dict[str, Any] | 
                 continue
     if not specs:
         return None
-    tasks = state.task_objects()
+    tasks = _all_task_objects(state)
     records = ledger.get("tasks", {})
+    spec_ids = {spec.id for spec in specs}
+
+    # Match the engine's current-phase rule: first phase with an unfinished
+    # work item or constraint, otherwise the last phase. A timeout is sticky.
     phase_id: str | None = None
     for spec in specs:
         task_ids = [task.id for task in tasks if task.phase == spec.id]
@@ -647,35 +634,78 @@ def phase_snapshot(state: RunState, ledger: dict[str, Any]) -> dict[str, Any] | 
             break
     if phase_id is None:
         phase_id = specs[-1].id
-    selected = next(spec for spec in specs if spec.id == phase_id)
-    budget: float | None
-    try:
-        budget = selected.budget_seconds
-    except ValueError:
-        budget = None
-    elapsed = state.phase_elapsed_for(phase_id)
-    phase_tasks = [task for task in tasks if task.phase == phase_id]
-    passed = [
-        task.id
-        for task in phase_tasks
-        if records.get(task.id, {}).get("status") == "done"
-    ]
-    pending = [task.id for task in phase_tasks if task.id not in passed]
-    status = str(getattr(state, "phase_status", "") or "")
-    if not status:
-        status = "running" if state.status == "running" else "completed"
+    state_phase_id = getattr(state, "phase_id", None)
+    state_phase_status = str(getattr(state, "phase_status", "") or "")
+    if state_phase_id in spec_ids and state_phase_status == "timeout":
+        phase_id = state_phase_id
+
+    stored_statuses = dict(getattr(state, "phase_statuses", {}) or {})
+    phases: list[dict[str, Any]] = []
+    for spec in specs:
+        phase_tasks = [task for task in tasks if task.phase == spec.id]
+        passed = [
+            task.id
+            for task in phase_tasks
+            if records.get(task.id, {}).get("status") == "done"
+        ]
+        pending = [task.id for task in phase_tasks if task.id not in passed]
+        status = stored_statuses.get(spec.id)
+        if not status:
+            if spec.id == phase_id:
+                status = (
+                    state_phase_status
+                    if state_phase_id == spec.id and state_phase_status
+                    else "completed"
+                    if state.status == "DONE"
+                    else "running"
+                    if state.status == "running"
+                    else "pending"
+                )
+            elif phase_tasks and all(
+                records.get(task.id, {}).get("status") == "done"
+                for task in phase_tasks
+            ):
+                status = "completed"
+            else:
+                status = "pending"
+        elapsed = state.phase_elapsed_for(spec.id)
+        if (
+            len(specs) == 1
+            and state.phase_id is None
+            and elapsed == 0
+        ):
+            elapsed = state.elapsed
+        try:
+            budget = spec.budget_seconds
+        except (TypeError, ValueError):
+            budget = None
+        remaining = (
+            round(max(0.0, budget - elapsed), 3) if budget is not None else None
+        )
+        phases.append(
+            {
+                "id": spec.id,
+                "name": spec.name or spec.id,
+                "index": specs.index(spec) + 1,
+                "total": len(specs),
+                "status": status,
+                "elapsed": round(elapsed, 3),
+                "budget": round(budget, 3) if budget is not None else None,
+                "remaining": remaining,
+                "passed": passed,
+                "pending": pending,
+            }
+        )
+
+    selected = next(item for item in phases if item["id"] == phase_id)
     return {
-        "id": phase_id,
-        "name": selected.name or selected.id,
-        "index": specs.index(selected) + 1,
-        "total": len(specs),
-        "status": status,
-        "elapsed": round(elapsed, 3),
-        "budget": round(budget, 3) if budget is not None else None,
-        "remaining": round(max(0.0, budget - elapsed), 3) if budget is not None else None,
-        "passed": passed,
-        "pending": pending,
-        "timeout_reason": str(getattr(state, "phase_timeout_reason", "") or ""),
+        **selected,
+        "timeout_reason": (
+            str(getattr(state, "phase_timeout_reason", "") or "")
+            if selected["status"] == "timeout"
+            else ""
+        ),
+        "phases": phases,
     }
 
 
@@ -760,6 +790,22 @@ def render_markdown(state: RunState, ledger: dict[str, Any]) -> str:
         )
         if phase["timeout_reason"]:
             lines.append(f"reason: {phase['timeout_reason']}")
+        lines.extend(["", "| Phase | Status | Elapsed / Budget | Passed | Pending |",
+                      "|---|---|---|---|---|"])
+        for item in phase["phases"]:
+            budget = (
+                fmt_clock(float(item["budget"]))
+                if item["budget"] is not None
+                else "\u2014"
+            )
+            time_text = f"{fmt_clock(float(item['elapsed']))} / {budget}"
+            passed = ", ".join(item["passed"]) or "\u2014"
+            pending = ", ".join(item["pending"]) or "\u2014"
+            lines.append(
+                f"| {item['id']} {_short(str(item['name']), 22)} | "
+                f"{item['status']} | {time_text} | "
+                f"{_short(passed, 18)} | {_short(pending, 18)} |"
+            )
     hidden = ledger.get("hidden") or {}
     if hidden:
         summary = "  ".join(
@@ -1100,7 +1146,7 @@ def build_cyber_deck(
         )
 
     def phase_line() -> Text | None:
-        if not view.phase_id or not view.phase_budget:
+        if not view.phase_id:
             return None
         percent = view.phase_percent
         color = _phase_color(percent, view.phase_status)
@@ -1111,16 +1157,25 @@ def build_cyber_deck(
             f"PHASE {view.phase_index}/{view.phase_total}  ",
             style=f"bold {color}",
         )
-        line.append(_short(view.phase_name, 20 if compact else 28), style=_DECK_TEXT)
         line.append(
-            f"  {fmt_clock(view.phase_elapsed)} / {fmt_clock(view.phase_budget)}  ",
-            style=_DECK_MUTED,
+            _short(view.phase_name, 14 if compact else 28), style=_DECK_TEXT
         )
-        line.append(f"[{bar}]", style=f"bold {color}")
+        if view.phase_budget is not None:
+            line.append(
+                f"  {fmt_clock(view.phase_elapsed)} / {fmt_clock(view.phase_budget)}  ",
+                style=_DECK_MUTED,
+            )
+            line.append(f"[{bar}]", style=f"bold {color}")
         if view.phase_status == "timeout":
             line.append("  TIMEOUT", style=f"bold {_DECK_RED}")
         elif view.phase_remaining is not None:
             line.append(f"  LEFT {fmt_clock(view.phase_remaining)}", style=_DECK_MUTED)
+        if view.phase_completed:
+            done = ", ".join(view.phase_completed)
+            line.append(
+                f"  DONE: {_short(done, 12 if compact else 28)}",
+                style=f"bold {_DECK_GREEN}",
+            )
         return line
 
     header = Text()

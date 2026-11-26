@@ -10,6 +10,7 @@ from waker.ui import (
     fx_enabled,
     mini_line,
     open_watch_window,
+    phase_snapshot,
     progress_bar,
     render_markdown,
 )
@@ -445,6 +446,15 @@ def test_viewmodel_phase_and_budget_line():
     assert view.phase_elapsed == 4330
     assert view.phase_budget == 7200
     assert view.phase_percent == 4330 / 7200 * 100
+    assert view.phase_completed == ["P1"]
+    snapshot = phase_snapshot(state, ledger)
+    assert snapshot is not None
+    assert [item["status"] for item in snapshot["phases"]] == [
+        "completed",
+        "running",
+    ]
+    assert snapshot["phases"][0]["passed"] == ["T1"]
+    assert snapshot["phases"][1]["pending"] == ["T2"]
 
     console = Console(width=120, record=True, force_terminal=True)
     console.print(build_cyber_deck(view, compact=False, frame=0, fx=True))
@@ -453,6 +463,62 @@ def test_viewmodel_phase_and_budget_line():
     assert "Docs" in text
     assert "01:12:10 / 02:00:00" in text
     assert "[######----]" in text
+    assert "DONE: P1" in text
+
+    report = render_markdown(state, ledger)
+    assert "| Phase | Status | Elapsed / Budget | Passed | Pending |" in report
+    assert "| P1 Core | completed |" in report
+    assert "| P2 Docs | running |" in report
+
+
+def test_legacy_status_has_no_phase_table():
+    state = make_state(done=1)
+    state.status = "running"
+    ledger = {
+        "tasks": {
+            "T1": {"status": "done", "evidence": {"files": ["src/a.py"], "gate": "pass"}},
+            "T2": {"status": "pending"},
+        }
+    }
+
+    assert phase_snapshot(state, ledger) is None
+    text = render_markdown(state, ledger)
+    assert "| Phase | Status |" not in text
+    view = WakerViewModel.from_state(state, ledger)
+    assert view.phase_id is None
+    assert view.phase_total == 0
+    assert view.phase_completed == []
+
+
+def test_phase_snapshot_includes_constraints_in_current_phase():
+    state = make_state(done=1)
+    state.phases = [
+        {"id": "P1", "name": "Core", "budget": "1h"},
+        {"id": "P2", "name": "Docs", "budget": "2h"},
+    ]
+    state.tasks[0]["phase"] = "P1"
+    state.tasks[1]["phase"] = "P2"
+    state.constraints = [
+        Task(id="C1", desc="security", kind="constraint", phase="P1").to_dict()
+    ]
+    state.phase_id = "P2"
+    state.phase_status = "running"
+    state.phase_elapsed = {"P2": 10}
+    ledger = {
+        "tasks": {
+            "T1": {"status": "done"},
+            "T2": {"status": "pending"},
+            "C1": {"status": "pending"},
+        }
+    }
+
+    snapshot = phase_snapshot(state, ledger)
+
+    assert snapshot is not None
+    assert snapshot["id"] == "P1"
+    assert snapshot["pending"] == ["C1"]
+    assert snapshot["phases"][0]["pending"] == ["C1"]
+    assert snapshot["phases"][1]["pending"] == ["T2"]
 
 
 def test_phase_colors_use_usage_thresholds():
@@ -562,4 +628,6 @@ def test_deck_height_fits_terminal_budget():
     for width, limit in ((120, 22), (80, 24)):
         console = Console(width=width, record=True, force_terminal=True)
         console.print(build_cyber_deck(view, compact=width < 100, frame=0, fx=True))
-        assert len(console.export_text().splitlines()) <= limit
+        lines = console.export_text().splitlines()
+        assert len(lines) <= limit
+        assert max(len(line) for line in lines) <= width

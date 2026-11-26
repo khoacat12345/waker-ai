@@ -384,6 +384,7 @@ def cmd_status(args) -> int:
     else:
         state, ledger, _ = load_latest(args.repo)
     if args.format == "json":
+        phase = phase_snapshot(state, ledger)
         payload = {
             "run_id": state.run_id,
             "status": state.status,
@@ -398,7 +399,8 @@ def cmd_status(args) -> int:
                 "verify_timeout": state.verify_timeout,
                 "freeze_after": state.freeze_after,
             },
-            "phase": phase_snapshot(state, ledger),
+            "phase": phase,
+            "phases": phase["phases"] if phase else [],
             "cost_usd": round(state.cost_usd, 6),
             "max_cost_usd": state.max_cost_usd,
             "tasks": ledger.get("tasks", {}),

@@ -182,6 +182,11 @@ def test_two_phase_run_keeps_both_completed_phases(repo: Path, tasks: list[Task]
     assert state.phase_completed_at["P1"] <= state.phase_started_at["P2"]
     assert state.phase_elapsed["P1"] >= 0
     assert state.phase_elapsed["P2"] >= 0
+    report = RunPaths(repo, result.run_id).report.read_text(encoding="utf-8")
+    assert "| P1 Core | completed |" in report
+    assert "| P2 Docs | completed |" in report
+    assert "- phase P1: completed" in report
+    assert "- phase P2: completed" in report
 
 
 def test_finish_done_requires_current_phase_tasks_to_be_done(repo: Path, tasks: list[Task]):
