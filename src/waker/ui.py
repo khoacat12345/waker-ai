@@ -606,8 +606,7 @@ def _all_task_objects(state: RunState) -> list[Task]:
     return tasks
 
 
-def phase_snapshot(state: RunState, ledger: dict[str, Any]) -> dict[str, Any] | None:
-    """Return all-phase truth for report/status/UI consumers."""
+def _phase_specs(state: RunState) -> list[PhaseSpec]:
     specs: list[PhaseSpec] = []
     for item in getattr(state, "phases", []) or []:
         if isinstance(item, dict):
@@ -615,96 +614,152 @@ def phase_snapshot(state: RunState, ledger: dict[str, Any]) -> dict[str, Any] | 
                 specs.append(PhaseSpec.from_dict(item))
             except (TypeError, ValueError):
                 continue
-    if not specs:
-        return None
-    tasks = _all_task_objects(state)
-    records = ledger.get("tasks", {})
-    spec_ids = {spec.id for spec in specs}
+    return specs
 
-    # Match the engine's current-phase rule: first phase with an unfinished
-    # work item or constraint, otherwise the last phase. A timeout is sticky.
-    phase_id: str | None = None
+
+def _current_phase_id(
+    specs: list[PhaseSpec],
+    tasks: list[Task],
+    records: dict[str, Any],
+    state_phase_id: str | None,
+    state_phase_status: str,
+) -> str:
+    # Match the engine: first phase with unfinished work, otherwise the last.
     for spec in specs:
         task_ids = [task.id for task in tasks if task.phase == spec.id]
         if task_ids and any(
             records.get(task_id, {}).get("status") != "done"
             for task_id in task_ids
         ):
-            phase_id = spec.id
-            break
-    if phase_id is None:
-        phase_id = specs[-1].id
+            return spec.id
+    if state_phase_id in {spec.id for spec in specs} and state_phase_status == "timeout":
+        return state_phase_id
+    return specs[-1].id
+
+
+def _phase_status(
+    spec_id: str,
+    phase_tasks: list[Task],
+    records: dict[str, Any],
+    stored_statuses: dict[str, str],
+    current_id: str,
+    state_phase_id: str | None,
+    state_phase_status: str,
+    state_status: str,
+) -> str:
+    status = stored_statuses.get(spec_id)
+    if status:
+        return status
+    if spec_id == current_id:
+        if state_phase_id == spec_id and state_phase_status:
+            return state_phase_status
+        if state_status == "DONE":
+            return "completed"
+        return "running" if state_status == "running" else "pending"
+    if phase_tasks and all(
+        records.get(task.id, {}).get("status") == "done"
+        for task in phase_tasks
+    ):
+        return "completed"
+    return "pending"
+
+
+def _phase_entry(
+    spec: PhaseSpec,
+    index: int,
+    total: int,
+    tasks: list[Task],
+    records: dict[str, Any],
+    stored_statuses: dict[str, str],
+    current_id: str,
+    state: RunState,
+    state_phase_id: str | None,
+    state_phase_status: str,
+) -> dict[str, Any]:
+    phase_tasks = [task for task in tasks if task.phase == spec.id]
+    passed = [
+        task.id
+        for task in phase_tasks
+        if records.get(task.id, {}).get("status") == "done"
+    ]
+    pending = [task.id for task in phase_tasks if task.id not in passed]
+    status = _phase_status(
+        spec.id,
+        phase_tasks,
+        records,
+        stored_statuses,
+        current_id,
+        state_phase_id,
+        state_phase_status,
+        state.status,
+    )
+    elapsed = state.phase_elapsed_for(spec.id)
+    if total == 1 and state.phase_id is None and elapsed == 0:
+        elapsed = state.elapsed
+    try:
+        budget = spec.budget_seconds
+    except (TypeError, ValueError):
+        budget = None
+    return {
+        "id": spec.id,
+        "name": spec.name or spec.id,
+        "index": index,
+        "total": total,
+        "status": status,
+        "elapsed": round(elapsed, 3),
+        "budget": round(budget, 3) if budget is not None else None,
+        "remaining": (
+            round(max(0.0, budget - elapsed), 3)
+            if budget is not None
+            else None
+        ),
+        "passed": passed,
+        "pending": pending,
+    }
+
+
+def _phase_timeout_reason(state: RunState, status: str) -> str:
+    if status != "timeout":
+        return ""
+    return str(getattr(state, "phase_timeout_reason", "") or "")
+
+
+def phase_snapshot(state: RunState, ledger: dict[str, Any]) -> dict[str, Any] | None:
+    """Return all-phase truth for report/status/UI consumers."""
+    specs = _phase_specs(state)
+    if not specs:
+        return None
+    tasks = _all_task_objects(state)
+    records = ledger.get("tasks", {})
     state_phase_id = getattr(state, "phase_id", None)
     state_phase_status = str(getattr(state, "phase_status", "") or "")
-    if state_phase_id in spec_ids and state_phase_status == "timeout":
-        phase_id = state_phase_id
-
+    current_id = _current_phase_id(
+        specs,
+        tasks,
+        records,
+        state_phase_id,
+        state_phase_status,
+    )
     stored_statuses = dict(getattr(state, "phase_statuses", {}) or {})
-    phases: list[dict[str, Any]] = []
-    for spec in specs:
-        phase_tasks = [task for task in tasks if task.phase == spec.id]
-        passed = [
-            task.id
-            for task in phase_tasks
-            if records.get(task.id, {}).get("status") == "done"
-        ]
-        pending = [task.id for task in phase_tasks if task.id not in passed]
-        status = stored_statuses.get(spec.id)
-        if not status:
-            if spec.id == phase_id:
-                status = (
-                    state_phase_status
-                    if state_phase_id == spec.id and state_phase_status
-                    else "completed"
-                    if state.status == "DONE"
-                    else "running"
-                    if state.status == "running"
-                    else "pending"
-                )
-            elif phase_tasks and all(
-                records.get(task.id, {}).get("status") == "done"
-                for task in phase_tasks
-            ):
-                status = "completed"
-            else:
-                status = "pending"
-        elapsed = state.phase_elapsed_for(spec.id)
-        if (
-            len(specs) == 1
-            and state.phase_id is None
-            and elapsed == 0
-        ):
-            elapsed = state.elapsed
-        try:
-            budget = spec.budget_seconds
-        except (TypeError, ValueError):
-            budget = None
-        remaining = (
-            round(max(0.0, budget - elapsed), 3) if budget is not None else None
+    phases = [
+        _phase_entry(
+            spec,
+            index,
+            len(specs),
+            tasks,
+            records,
+            stored_statuses,
+            current_id,
+            state,
+            state_phase_id,
+            state_phase_status,
         )
-        phases.append(
-            {
-                "id": spec.id,
-                "name": spec.name or spec.id,
-                "index": specs.index(spec) + 1,
-                "total": len(specs),
-                "status": status,
-                "elapsed": round(elapsed, 3),
-                "budget": round(budget, 3) if budget is not None else None,
-                "remaining": remaining,
-                "passed": passed,
-                "pending": pending,
-            }
-        )
-
-    selected = next(item for item in phases if item["id"] == phase_id)
+        for index, spec in enumerate(specs, start=1)
+    ]
+    selected = next(item for item in phases if item["id"] == current_id)
     return {
         **selected,
-        "timeout_reason": (
-            str(getattr(state, "phase_timeout_reason", "") or "")
-            if selected["status"] == "timeout"
-            else ""
-        ),
+        "timeout_reason": _phase_timeout_reason(state, str(selected["status"])),
         "phases": phases,
     }
 
@@ -739,6 +794,75 @@ def _task_rows(state: RunState, ledger: dict[str, Any]) -> list[list[str]]:
     return rows
 
 
+def _phase_table_lines(phase: dict[str, Any]) -> list[str]:
+    lines = ["", "| Phase | Status | Elapsed / Budget | Passed | Pending |",
+             "|---|---|---|---|---|"]
+    for item in phase["phases"]:
+        budget = (
+            fmt_clock(float(item["budget"]))
+            if item["budget"] is not None
+            else "\u2014"
+        )
+        time_text = f"{fmt_clock(float(item['elapsed']))} / {budget}"
+        passed = ", ".join(item["passed"]) or "\u2014"
+        pending = ", ".join(item["pending"]) or "\u2014"
+        lines.append(
+            f"| {item['id']} {_short(str(item['name']), 22)} | "
+            f"{item['status']} | {time_text} | "
+            f"{_short(passed, 18)} | {_short(pending, 18)} |"
+        )
+    return lines
+
+
+def _phase_markdown_lines(phase: dict[str, Any]) -> list[str]:
+    lines = [
+        "",
+        f"**Phase {phase['index']}/{phase['total']} \u00b7 {phase['name']} "
+        f"\u00b7 {phase['status'].upper()}**",
+    ]
+    if phase["budget"] is not None:
+        lines.append(
+            f"budget: {fmt_clock(phase['elapsed'])} / {fmt_clock(phase['budget'])} "
+            f"\u00b7 left {fmt_clock(phase['remaining'])}"
+        )
+    lines.append(
+        f"passed: {', '.join(phase['passed']) or 'none'} \u00b7 "
+        f"pending: {', '.join(phase['pending']) or 'none'}"
+    )
+    if phase["timeout_reason"]:
+        lines.append(f"reason: {phase['timeout_reason']}")
+    lines.extend(_phase_table_lines(phase))
+    return lines
+
+
+def _test_label(test_exit: int | None) -> str:
+    if test_exit is None:
+        return "\u2014"
+    return "\u2705 PASS" if test_exit == 0 else "\u274c FAIL"
+
+
+def _hidden_markdown_lines(hidden: dict[str, Any]) -> list[str]:
+    if not hidden:
+        return []
+    summary = "  ".join(
+        f"{name}: {record.get('passed', 0)}/{record.get('total', 0)}"
+        for name, record in hidden.items()
+    )
+    return [f"hidden: {summary}"]
+
+
+def _failure_markdown_lines(failures: list[str]) -> list[str]:
+    if not failures:
+        return []
+    return ["", "Latest test failures:", *(f"- {failure}" for failure in failures[:5])]
+
+
+def _final_markdown_lines(state: RunState) -> list[str]:
+    if not state.diagnosis:
+        return []
+    return ["", f"Final diagnosis: **{state.diagnosis}** \u00b7 status: `{state.status}`"]
+
+
 def render_markdown(state: RunState, ledger: dict[str, Any]) -> str:
     tasks = state.task_objects()
     task_ids = {task.id for task in tasks}
@@ -753,12 +877,7 @@ def render_markdown(state: RunState, ledger: dict[str, Any]) -> str:
     percent = int(round(100 * done / total)) if total else 0
     test = ledger.get("test", {})
     test_exit = test.get("exit_code")
-    if test_exit is None:
-        test_label = "\u2014"
-    elif test_exit == 0:
-        test_label = "\u2705 PASS"
-    else:
-        test_label = "\u274c FAIL"
+    test_label = _test_label(test_exit)
 
     lines = [
         f"**waker \u00b7 run {state.run_id} \u00b7 {done}/{total} \u2014 {percent}%**",
@@ -774,59 +893,15 @@ def render_markdown(state: RunState, ledger: dict[str, Any]) -> str:
         lines.append(quality_line(ledger))
     phase = phase_snapshot(state, ledger)
     if phase:
-        lines.append("")
-        lines.append(
-            f"**Phase {phase['index']}/{phase['total']} \u00b7 {phase['name']} "
-            f"\u00b7 {phase['status'].upper()}**"
-        )
-        if phase["budget"] is not None:
-            lines.append(
-                f"budget: {fmt_clock(phase['elapsed'])} / {fmt_clock(phase['budget'])} "
-                f"\u00b7 left {fmt_clock(phase['remaining'])}"
-            )
-        lines.append(
-            f"passed: {', '.join(phase['passed']) or 'none'} \u00b7 "
-            f"pending: {', '.join(phase['pending']) or 'none'}"
-        )
-        if phase["timeout_reason"]:
-            lines.append(f"reason: {phase['timeout_reason']}")
-        lines.extend(["", "| Phase | Status | Elapsed / Budget | Passed | Pending |",
-                      "|---|---|---|---|---|"])
-        for item in phase["phases"]:
-            budget = (
-                fmt_clock(float(item["budget"]))
-                if item["budget"] is not None
-                else "\u2014"
-            )
-            time_text = f"{fmt_clock(float(item['elapsed']))} / {budget}"
-            passed = ", ".join(item["passed"]) or "\u2014"
-            pending = ", ".join(item["pending"]) or "\u2014"
-            lines.append(
-                f"| {item['id']} {_short(str(item['name']), 22)} | "
-                f"{item['status']} | {time_text} | "
-                f"{_short(passed, 18)} | {_short(pending, 18)} |"
-            )
+        lines.extend(_phase_markdown_lines(phase))
     hidden = ledger.get("hidden") or {}
-    if hidden:
-        summary = "  ".join(
-            f"{name}: {record.get('passed', 0)}/{record.get('total', 0)}"
-            for name, record in hidden.items()
-        )
-        lines.append(f"hidden: {summary}")
+    lines.extend(_hidden_markdown_lines(hidden))
     lines.extend(["", "|   | Task | Work | Evidence | Gate |",
                   "|---|------|------|-----------|------|"])
     for icon, task_id, desc, evidence, gate in _task_rows(state, ledger):
         lines.append(f"| {icon} | {task_id} | {desc} | {evidence} | {gate} |")
-
-    failures = test.get("failed") or []
-    if failures:
-        lines.append("")
-        lines.append("Latest test failures:")
-        for failure in failures[:5]:
-            lines.append(f"- {failure}")
-    if state.diagnosis:
-        lines.append("")
-        lines.append(f"Final diagnosis: **{state.diagnosis}** \u00b7 status: `{state.status}`")
+    lines.extend(_failure_markdown_lines(test.get("failed") or []))
+    lines.extend(_final_markdown_lines(state))
     return "\n".join(lines)
 
 

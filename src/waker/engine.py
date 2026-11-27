@@ -1340,39 +1340,34 @@ class Engine:
             return warning, False
         return None, False
 
-    def _sync_phase(self) -> None:
-        state = self.state
-        if state is None or self.paths is None:
-            return
-        current = self._current_phase_id()
-        if current == state.phase_id:
-            if not current:
-                return
-            changed = False
-            status = state.phase_status_for(current)
-            if status == "pending":
-                now = time.time()
-                started = (
-                    state.phase_started_ts
-                    if state.phase_started_ts is not None
-                    else now
-                )
-                state.mark_phase(current, "running", started_at=started)
-                state.phase_started_ts = started
-                status = "running"
-                changed = True
-                self._emit_phase_started(current)
-            elif status == "running" and state.phase_started_ts is None:
-                now = time.time()
-                state.phase_started_ts = now
-                state.phase_started_at.setdefault(current, now)
-                changed = True
-            if state.phase_status != status:
-                state.phase_status = status
-                changed = True
-            if changed:
-                state.save(self.paths.state)
-            return
+    def _sync_current_phase(self, state: RunState, current: str | None) -> bool:
+        if not current:
+            return False
+        changed = False
+        status = state.phase_status_for(current)
+        if status == "pending":
+            now = time.time()
+            started = (
+                state.phase_started_ts
+                if state.phase_started_ts is not None
+                else now
+            )
+            state.mark_phase(current, "running", started_at=started)
+            state.phase_started_ts = started
+            status = "running"
+            changed = True
+            self._emit_phase_started(current)
+        elif status == "running" and state.phase_started_ts is None:
+            now = time.time()
+            state.phase_started_ts = now
+            state.phase_started_at.setdefault(current, now)
+            changed = True
+        if state.phase_status != status:
+            state.phase_status = status
+            changed = True
+        return changed
+
+    def _transition_phase(self, state: RunState, current: str | None) -> None:
         now = time.time()
         old = state.phase_id
         old_completed = False
@@ -1397,6 +1392,17 @@ class Engine:
             self._emit_phase_completed(old)
         if current:
             self._emit_phase_started(current)
+
+    def _sync_phase(self) -> None:
+        state = self.state
+        if state is None or self.paths is None:
+            return
+        current = self._current_phase_id()
+        if current == state.phase_id:
+            if self._sync_current_phase(state, current):
+                state.save(self.paths.state)
+            return
+        self._transition_phase(state, current)
         state.save(self.paths.state)
 
     def _message_for(self, task_id: str) -> str:

@@ -111,6 +111,144 @@ def _cli(*args: str, env: dict[str, str]) -> subprocess.CompletedProcess:
     )
 
 
+def _demo_tasks() -> list[Task]:
+    return [
+        Task(
+            id="T1",
+            desc="P1 handoff task",
+            scope=["src/a.txt"],
+            verify=_exists("src/a.txt"),
+            phase="P1",
+        ),
+        Task(
+            id="T2",
+            desc="P2 pending task",
+            scope=["src/b.txt"],
+            verify=_exists("src/b.txt"),
+            phase="P2",
+        ),
+    ]
+
+
+def _demo_engine(repo: Path) -> Engine:
+    return Engine(
+        EngineConfig(
+            repo=str(repo),
+            tasks=_demo_tasks(),
+            agent_command=_agent_command(repo),
+            test_command=None,
+            phases=[PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "2h")],
+            max_kicks=3,
+            turn_timeout=30.0,
+            verify_timeout=30.0,
+            freeze_probe=False,
+        )
+    )
+
+
+def _wait_for_handoff(engine: Engine) -> RunState:
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if engine.paths is not None and engine.paths.state.exists():
+            live = RunState.load(engine.paths.state)
+            if (
+                live.status == "running"
+                and live.phase_id == "P2"
+                and live.phase_status == "running"
+            ):
+                return live
+        time.sleep(0.05)
+    raise RuntimeError("dogfood did not reach the P1 -> P2 handoff in time")
+
+
+def _status_payload(repo: Path, run_id: str, env: dict[str, str]) -> dict:
+    status = _cli(
+        "status",
+        "--repo",
+        str(repo),
+        "--run",
+        run_id,
+        "--format",
+        "json",
+        env=env,
+    )
+    if status.returncode != 0:
+        raise RuntimeError(status.stderr)
+    return json.loads(status.stdout)
+
+
+def _print_live_state(
+    repo: Path,
+    state: RunState,
+    ledger: dict,
+    payload: dict,
+    run_id: str,
+    env: dict[str, str],
+) -> None:
+    print("PHASE HANDOFF DOGFOOD (live run)")
+    print(f"repo: {repo}")
+    print(f"run:  {run_id}")
+    print(f"run_status: {state.status}")
+    print(f"phase_id: {state.phase_id}")
+    print(f"phase_status: {state.phase_status}")
+    print(
+        "phases: "
+        + ", ".join(
+            f"{phase['id']}={phase['status']}" for phase in payload["phases"]
+        )
+    )
+    print()
+    print(render_markdown(state, ledger))
+    print()
+    print("status --format json:")
+    print(
+        json.dumps(
+            {"phase": payload["phase"], "phases": payload["phases"]},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    print()
+    view = WakerViewModel.from_paths(RunPaths(repo, run_id))
+    console = Console(width=120, force_terminal=False)
+    console.print(build_cyber_deck(view, compact=False, frame=0, fx=False))
+    print()
+    print("live UI commands:")
+    print(f"  waker watch --repo {repo} --run {run_id}")
+    print(f"  waker watch --repo {repo} --run {run_id} --window")
+    print(f"  waker watch --repo {repo} --run {run_id} --mini")
+    mini = _cli(
+        "watch",
+        "--repo",
+        str(repo),
+        "--run",
+        run_id,
+        "--mini",
+        env=env,
+    )
+    if mini.returncode != 0:
+        raise RuntimeError(mini.stderr)
+    print(f"\nwatch --mini: {mini.stdout.strip()}")
+
+
+def _finish_worker(
+    worker: threading.Thread,
+    errors: list[BaseException],
+    paths,
+) -> None:
+    worker.join(timeout=30)
+    if worker.is_alive():
+        raise RuntimeError("dogfood engine did not finish in time")
+    if errors:
+        raise errors[0]
+    final_state = RunState.load(paths.state)
+    print(f"\nfinal diagnosis: {final_state.diagnosis}")
+    print(f"final phases: {final_state.phase_statuses}")
+    print(f"report: {paths.report}")
+    print("\nWindow launcher is covered by test_open_watch_window_is_idempotent.")
+    print("No token, secret, network, or real agent was used.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -119,7 +257,6 @@ def main() -> int:
         help="keep the temporary demo repo for inspection",
     )
     args = parser.parse_args()
-
     repo = Path(tempfile.mkdtemp(prefix="waker-phase-dogfood-"))
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
@@ -128,63 +265,20 @@ def main() -> int:
 
     try:
         _init_repo(repo)
-        tasks = [
-            Task(
-                id="T1",
-                desc="P1 handoff task",
-                scope=["src/a.txt"],
-                verify=_exists("src/a.txt"),
-                phase="P1",
-            ),
-            Task(
-                id="T2",
-                desc="P2 pending task",
-                scope=["src/b.txt"],
-                verify=_exists("src/b.txt"),
-                phase="P2",
-            ),
-        ]
-        engine = Engine(
-            EngineConfig(
-                repo=str(repo),
-                tasks=tasks,
-                agent_command=_agent_command(repo),
-                test_command=None,
-                phases=[PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "2h")],
-                max_kicks=3,
-                turn_timeout=30.0,
-                verify_timeout=30.0,
-                freeze_probe=False,
-            )
-        )
-        outcome: dict[str, object] = {}
+        engine = _demo_engine(repo)
+        errors: list[BaseException] = []
 
         def run_engine() -> None:
             try:
-                outcome["result"] = engine.run()
+                engine.run()
             except BaseException as exc:  # noqa: BLE001 - report dogfood failure
-                outcome["error"] = exc
+                errors.append(exc)
 
         worker = threading.Thread(target=run_engine, name="waker-dogfood", daemon=True)
         worker.start()
-
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            if engine.paths is not None and engine.paths.state.exists():
-                live = RunState.load(engine.paths.state)
-                if (
-                    live.status == "running"
-                    and live.phase_id == "P2"
-                    and live.phase_status == "running"
-                ):
-                    break
-            time.sleep(0.05)
-        else:
-            raise RuntimeError("dogfood did not reach the P1 -> P2 handoff in time")
-
+        state = _wait_for_handoff(engine)
         assert engine.paths is not None
         paths = engine.paths
-        state = RunState.load(paths.state)
         ledger = read_json(paths.ledger)
         snapshot = phase_snapshot(state, ledger)
         assert state.phase_statuses == {"P1": "completed", "P2": "running"}
@@ -193,83 +287,9 @@ def main() -> int:
             "completed",
             "running",
         ]
-
-        run_id = state.run_id
-        status = _cli(
-            "status",
-            "--repo",
-            str(repo),
-            "--run",
-            run_id,
-            "--format",
-            "json",
-            env=env,
-        )
-        if status.returncode != 0:
-            raise RuntimeError(status.stderr)
-        payload = json.loads(status.stdout)
-
-        print("PHASE HANDOFF DOGFOOD (live run)")
-        print(f"repo: {repo}")
-        print(f"run:  {run_id}")
-        print(f"run_status: {state.status}")
-        print(f"phase_id: {state.phase_id}")
-        print(f"phase_status: {state.phase_status}")
-        print(
-            "phases: "
-            + ", ".join(
-                f"{phase['id']}={phase['status']}"
-                for phase in payload["phases"]
-            )
-        )
-        print()
-        print(render_markdown(state, ledger))
-        print()
-        print("status --format json:")
-        print(
-            json.dumps(
-                {
-                    "phase": payload["phase"],
-                    "phases": payload["phases"],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        print()
-        view = WakerViewModel.from_paths(paths)
-        console = Console(width=120, force_terminal=False)
-        console.print(build_cyber_deck(view, compact=False, frame=0, fx=False))
-        print()
-        print("live UI commands:")
-        print(f"  waker watch --repo {repo} --run {run_id}")
-        print(f"  waker watch --repo {repo} --run {run_id} --window")
-        print(f"  waker watch --repo {repo} --run {run_id} --mini")
-
-        mini = _cli(
-            "watch",
-            "--repo",
-            str(repo),
-            "--run",
-            run_id,
-            "--mini",
-            env=env,
-        )
-        if mini.returncode != 0:
-            raise RuntimeError(mini.stderr)
-        print(f"\nwatch --mini: {mini.stdout.strip()}")
-
-        worker.join(timeout=30)
-        if worker.is_alive():
-            raise RuntimeError("dogfood engine did not finish in time")
-        if "error" in outcome:
-            raise outcome["error"]  # type: ignore[misc]
-        final_state = RunState.load(paths.state)
-        print(f"\nfinal diagnosis: {final_state.diagnosis}")
-        print(f"final phases: {final_state.phase_statuses}")
-        print(f"report: {paths.report}")
-        print("\nWindow launcher is covered by test_open_watch_window_is_idempotent.")
-        print("No token, secret, network, or real agent was used.")
+        payload = _status_payload(repo, state.run_id, env)
+        _print_live_state(repo, state, ledger, payload, state.run_id, env)
+        _finish_worker(worker, errors, paths)
         return 0
     finally:
         if args.keep:

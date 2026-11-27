@@ -136,6 +136,149 @@ def _barrier_lines(
     return ["Do not start next phase work."]
 
 
+def _task_detail_lines(task: Task) -> list[str]:
+    lines = [_task_line(task)]
+    if task.public_api:
+        lines.append("  public API:")
+        lines.extend(f"  - {item}" for item in task.public_api)
+    if task.blind:
+        lines.append("  hidden tests: present (not shown; must pass 100%)")
+    return lines
+
+
+def _initial_phase_lines(
+    current: PhaseSpec | None,
+    phases: list[PhaseSpec],
+    phase_id: str | None,
+    scoped_tasks: list[Task],
+) -> list[str]:
+    if current is None:
+        return []
+    task_ids = ", ".join(task.id for task in scoped_tasks) or "(none)"
+    return [
+        "",
+        f"CURRENT PHASE: {_phase_label(current)}",
+        f"PHASE BUDGET: {_phase_budget_label(current)}",
+        f"PHASE SCOPE TASKS: {task_ids}",
+        *_barrier_lines(phases, phase_id, "running"),
+    ]
+
+
+def _initial_constraint_lines(constraints: list[Task]) -> list[str]:
+    if not constraints:
+        return []
+    lines = ["", "CONSTRAINTS (must not violate):"]
+    for constraint in constraints:
+        check = constraint.command or "(no check declared)"
+        lines.append(f"- {constraint.id}: {constraint.desc} (check: {check})")
+    return lines
+
+
+def _initial_rule_lines(test_command: str | None) -> list[str]:
+    lines = [
+        "",
+        "Rules:",
+        "1. Do not edit test files. Do not add skip/xfail.",
+        "2. Only claim done when every task has real changes within its scope.",
+    ]
+    if test_command:
+        lines.append(f"3. Before claiming done, run: {test_command}")
+    lines.append("4. If truly blocked, print exactly one line: BLOCKED: <reason>")
+    return lines
+
+
+def _wake_phase_lines(
+    phases: list[PhaseSpec],
+    tasks: list[Task],
+    ledger: dict,
+    phase_id: str | None,
+    phase_status: str | None,
+    phase_elapsed: float | None,
+    phase_remaining: float | None,
+    phase_statuses: dict[str, str] | None,
+    current: PhaseSpec | None,
+    missing: list[Task],
+) -> list[str]:
+    if current is None or phase_id is None:
+        return []
+    statuses = _resolved_phase_statuses(
+        phases,
+        tasks,
+        ledger,
+        phase_statuses,
+        phase_id,
+        phase_status,
+    )
+    current_status = phase_status or statuses.get(phase_id) or "running"
+    remaining = phase_remaining
+    budget = _phase_budget_seconds(current)
+    if remaining is None and budget is not None:
+        elapsed = max(0.0, float(phase_elapsed or 0.0))
+        remaining = max(0.0, budget - elapsed)
+    lines = [
+        f"PHASE: {_phase_label(current)} ({current_status})",
+        f"COMPLETED PHASES: "
+        f"{_completed_phases_text(phases, tasks, ledger, statuses)}",
+        f"REMAINING: {_fmt_phase_clock(remaining)}",
+        "PENDING IN CURRENT PHASE: "
+        f"{', '.join(task.id for task in missing) or 'none'}",
+        *_barrier_lines(phases, phase_id, current_status),
+        "",
+    ]
+    return lines
+
+
+def _wake_missing_lines(missing: list[Task]) -> list[str]:
+    if not missing:
+        return ["NOT DONE: (no tasks missing scope)"]
+    return ["NOT DONE:", *(_task_line(task) for task in missing)]
+
+
+def _wake_failure_lines(failures: list[Failure]) -> list[str]:
+    if not failures:
+        return []
+    lines = ["", f"Tests are red ({len(failures)} failures):"]
+    for failure in failures[:MAX_FAILURES]:
+        message = f" - {failure.message}" if failure.message else ""
+        lines.append(f"- {failure.label()}{message}")
+    return lines
+
+
+def _constraint_reminder_lines(constraints: list[Task]) -> list[str]:
+    if not constraints:
+        return []
+    return ["", "Constraints reminder:", *(f"- {constraint.desc}" for constraint in constraints)]
+
+
+def _hidden_lines(
+    hidden_summary: list[str] | None,
+    hidden_failures: list[str] | None,
+) -> list[str]:
+    lines: list[str] = []
+    if hidden_summary:
+        lines.extend(["", "Hidden suite:", *(f"- {item}" for item in hidden_summary)])
+    if hidden_failures:
+        lines.extend(
+            [
+                "",
+                "Hidden failures (sanitized, no source):",
+                *(f"- {item}" for item in hidden_failures[:5]),
+            ]
+        )
+    return lines
+
+
+def _wake_rule_lines(missing: list[Task], test_command: str | None) -> list[str]:
+    lines = [""]
+    if missing:
+        lines.append(f"Next action: {missing[0].id} - {missing[0].desc}")
+    lines.append("Do not edit test files. Do not add skip/xfail.")
+    if test_command:
+        lines.append(f"When done, run: {test_command}")
+    lines.append("If truly blocked: print exactly one line: BLOCKED: <reason>")
+    return lines
+
+
 def build_initial_prompt(
     tasks: list[Task],
     constraints: list[Task],
@@ -149,37 +292,16 @@ def build_initial_prompt(
     current = _phase_by_id(phase_specs, phase_id)
     scoped_tasks = _phase_tasks(tasks, phase_id) if current else list(tasks)
     lines = ["[waker] Starting run. Work contract:"]
-    if current:
-        lines.append("")
-        lines.append(f"CURRENT PHASE: {_phase_label(current)}")
-        lines.append(f"PHASE BUDGET: {_phase_budget_label(current)}")
-        task_ids = ", ".join(task.id for task in scoped_tasks) or "(none)"
-        lines.append(f"PHASE SCOPE TASKS: {task_ids}")
-        lines.extend(_barrier_lines(phase_specs, phase_id, "running"))
+    lines.extend(_initial_phase_lines(current, phase_specs, phase_id, scoped_tasks))
     for task in scoped_tasks:
-        lines.append(_task_line(task))
-        if task.public_api:
-            lines.append("  public API:")
-            lines.extend(f"  - {item}" for item in task.public_api)
-        if task.blind:
-            lines.append("  hidden tests: present (not shown; must pass 100%)")
-    if constraints:
-        lines.append("")
-        lines.append("CONSTRAINTS (must not violate):")
-        for constraint in constraints:
-            check = constraint.command or "(no check declared)"
-            lines.append(f"- {constraint.id}: {constraint.desc} (check: {check})")
+        lines.extend(_task_detail_lines(task))
+    lines.extend(_initial_constraint_lines(constraints))
     if preferences:
-        lines.append("")
-        lines.append("Preferences (not machine-graded; reference only):")
-        lines.extend(f"- {pref}" for pref in preferences)
-    lines.append("")
-    lines.append("Rules:")
-    lines.append("1. Do not edit test files. Do not add skip/xfail.")
-    lines.append("2. Only claim done when every task has real changes within its scope.")
-    if test_command:
-        lines.append(f"3. Before claiming done, run: {test_command}")
-    lines.append("4. If truly blocked, print exactly one line: BLOCKED: <reason>")
+        lines.extend(
+            ["", "Preferences (not machine-graded; reference only):"]
+            + [f"- {pref}" for pref in preferences]
+        )
+    lines.extend(_initial_rule_lines(test_command))
     return "\n".join(lines)
 
 
@@ -209,76 +331,28 @@ def build_wake_prompt(
     done = set(done_ids(ledger))
     missing = [task for task in scoped_tasks if task.id not in done]
     lines = [f"[waker kick {kick}/{max_kicks}] reason: {diagnosis.value}", ""]
-
-    if current and phase_id:
-        statuses = _resolved_phase_statuses(
+    lines.extend(
+        _wake_phase_lines(
             phase_specs,
             tasks,
             ledger,
-            phase_statuses,
             phase_id,
             phase_status,
+            phase_elapsed,
+            phase_remaining,
+            phase_statuses,
+            current,
+            missing,
         )
-        current_status = phase_status or statuses.get(phase_id) or "running"
-        remaining = phase_remaining
-        budget = _phase_budget_seconds(current)
-        if remaining is None and budget is not None:
-            elapsed = max(0.0, float(phase_elapsed or 0.0))
-            remaining = max(0.0, budget - elapsed)
-        lines.extend(
-            [
-                f"PHASE: {_phase_label(current)} ({current_status})",
-                f"COMPLETED PHASES: "
-                f"{_completed_phases_text(phase_specs, tasks, ledger, statuses)}",
-                f"REMAINING: {_fmt_phase_clock(remaining)}",
-                "PENDING IN CURRENT PHASE: "
-                f"{', '.join(task.id for task in missing) or 'none'}",
-            ]
-        )
-        lines.extend(_barrier_lines(phase_specs, phase_id, current_status))
-        lines.append("")
-
+    )
     lines.append(f"DONE: {', '.join(sorted(done)) or 'none yet'}")
-    if missing:
-        lines.append("NOT DONE:")
-        for task in missing:
-            lines.append(_task_line(task))
-    else:
-        lines.append("NOT DONE: (no tasks missing scope)")
-
-    if failures:
-        lines.append("")
-        lines.append(f"Tests are red ({len(failures)} failures):")
-        for failure in failures[:MAX_FAILURES]:
-            message = f" - {failure.message}" if failure.message else ""
-            lines.append(f"- {failure.label()}{message}")
-
-    if constraints:
-        lines.append("")
-        lines.append("Constraints reminder:")
-        for constraint in constraints:
-            lines.append(f"- {constraint.desc}")
-
-    if hidden_summary:
-        lines.append("")
-        lines.append("Hidden suite:")
-        lines.extend(f"- {item}" for item in hidden_summary)
-    if hidden_failures:
-        lines.append("")
-        lines.append("Hidden failures (sanitized, no source):")
-        lines.extend(f"- {item}" for item in hidden_failures[:5])
-
+    lines.extend(_wake_missing_lines(missing))
+    lines.extend(_wake_failure_lines(failures))
+    lines.extend(_constraint_reminder_lines(constraints))
+    lines.extend(_hidden_lines(hidden_summary, hidden_failures))
     if notes:
-        lines.append("")
-        lines.extend(notes)
-
-    lines.append("")
-    if missing:
-        lines.append(f"Next action: {missing[0].id} - {missing[0].desc}")
-    lines.append("Do not edit test files. Do not add skip/xfail.")
-    if test_command:
-        lines.append(f"When done, run: {test_command}")
-    lines.append("If truly blocked: print exactly one line: BLOCKED: <reason>")
+        lines.extend(["", *notes])
+    lines.extend(_wake_rule_lines(missing, test_command))
     return "\n".join(lines)
 
 
