@@ -32,9 +32,19 @@ waker start --detach --repo . --tasks .waker/tasks.yaml \
   [--max-kicks 5] [--max-cost 1.0]
 ```
 
-5. Answer immediately, do not go silent: "Running in the background. You can
-   ask me for progress in chat, or open a terminal and run
-   `waker watch --repo .` for the live view."
+5. Answer immediately, do not go silent. Give the concrete live-view command:
+   ```powershell
+   waker watch --repo . --run <run_id>
+   waker watch --repo . --run <run_id> --window   # Windows GUI
+   waker watch --repo . --run <run_id> --mini     # SSH/chatbox fallback
+   ```
+
+## Live UI
+
+Always attach to the existing run with the concrete run id. `--window` opens a
+separate Windows terminal and waits for Enter before closing; `--hold` is only
+for that window process. Use `--mini` when GUI/TTY is unavailable. Never use
+raw key reads in a chatbox, and never start a second run just to view progress.
 
 ## Stop
 

@@ -111,10 +111,26 @@ waker start --detach --tasks .waker/tasks.yaml \
   --adapter opencode --model <provider/model> --test "pytest tests/ -q"
 
 waker status --repo .
-waker watch --repo .
+waker watch --repo . --run <run_id>
 waker dashboard --repo . --open
 waker stop --repo .
 ```
+
+### How to see it live
+
+```powershell
+# Watch the current run in this terminal
+waker watch --repo . --run <run_id>
+
+# Windows: separate terminal window (waits for Enter before closing)
+waker watch --repo . --run <run_id> --window
+
+# SSH / chatbox / no GUI fallback
+waker watch --repo . --run <run_id> --mini
+```
+
+`--window` is Windows-only. If it cannot open, use `--mini`; do not start a
+second run just to view progress.
 
 Install the chatbox skill:
 
@@ -424,10 +440,10 @@ Phase reports: `.waker/runs/phase1_report.md`, `phase2_report.md`, `phase3_repor
 
 ## Status
 
-**v2.3.0 — Phase budget enforcement with resumable extensions** — plus
-the default-on deterministic AST anti-slop watchdog, chatbox Grill-Me,
-timeout profiles, baseline tracking, selective rollback, SARIF, and the Rich
-Cyber-Deck.
+**v2.3.1 — Phase completion reporting and all-phase visibility** — plus
+the phase-budget enforcement, resumable extensions, default-on deterministic
+AST anti-slop watchdog, chatbox Grill-Me, timeout profiles, baseline tracking,
+selective rollback, SARIF, and the Rich Cyber-Deck.
 
 Maturity:
 
@@ -438,8 +454,9 @@ Maturity:
 - **PTY T3** — Windows only; POSIX support is planned.
 - **Cost guard** — exact for OpenCode, best-effort for Claude, 0 for generic/PTY.
 
-PyPI: **v2.3.0 is published**; `pip install --upgrade waker-ai` gets the
-phase-budget release. Pin `waker-ai==1.2.0` only for pre-anti-slop behavior.
+PyPI: **v2.3.1 is prepared for release**; v2.3.0 remains the published version
+until the v2.3.1 release is approved. `pip install --upgrade waker-ai` gets the
+latest published release. Pin `waker-ai==1.2.0` only for pre-anti-slop behavior.
 
 ## License
 

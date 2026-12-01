@@ -176,46 +176,55 @@ class OxlintAdapter(ExternalAdapter):
                 return values
         return []
 
+    def _grouped_findings(self, repo: Path, item: dict) -> list[Finding]:
+        file = item.get("filename") or item.get("filePath") or item.get("path")
+        findings: list[Finding] = []
+        for message in item["messages"]:
+            if not isinstance(message, dict):
+                continue
+            finding = self.make_finding(
+                repo,
+                file=file,
+                line=message.get("line"),
+                column=message.get("column"),
+                rule=message.get("ruleId") or message.get("code"),
+                message=message.get("message"),
+            )
+            if finding is not None:
+                findings.append(finding)
+        return findings
+
+    @staticmethod
+    def _first(item: dict, *keys: str):
+        for key in keys:
+            value = item.get(key)
+            if value:
+                return value
+        return None
+
+    def _flat_finding(self, repo: Path, item: dict) -> Finding | None:
+        labels = self._first(item, "labels", "label") or []
+        label = labels[0] if isinstance(labels, list) and labels else {}
+        span = label.get("span") if isinstance(label, dict) else {}
+        span = span or {}
+        return self.make_finding(
+            repo,
+            file=self._first(item, "filename", "filePath", "path", "file"),
+            line=self._first(item, "line", "startLine") or span.get("line"),
+            column=self._first(item, "column") or span.get("column"),
+            rule=self._first(item, "code", "ruleId", "rule"),
+            message=self._first(item, "message", "description"),
+        )
+
     def parse(self, payload: str, repo: Path) -> list[Finding]:
         findings: list[Finding] = []
         for item in self._diagnostics(payload):
             if not isinstance(item, dict):
                 continue
-            # Some oxlint output groups messages by file, like ESLint.
             if isinstance(item.get("messages"), list):
-                file = item.get("filename") or item.get("filePath") or item.get("path")
-                for message in item["messages"]:
-                    if isinstance(message, dict):
-                        finding = self.make_finding(
-                            repo,
-                            file=file,
-                            line=message.get("line"),
-                            column=message.get("column"),
-                            rule=message.get("ruleId") or message.get("code"),
-                            message=message.get("message"),
-                        )
-                        if finding is not None:
-                            findings.append(finding)
+                findings.extend(self._grouped_findings(repo, item))
                 continue
-
-            labels = item.get("labels") or item.get("label") or []
-            label = labels[0] if isinstance(labels, list) and labels else {}
-            span = label.get("span") if isinstance(label, dict) else {}
-            span = span or {}
-            file = (
-                item.get("filename")
-                or item.get("filePath")
-                or item.get("path")
-                or item.get("file")
-            )
-            finding = self.make_finding(
-                repo,
-                file=file,
-                line=item.get("line") or item.get("startLine") or span.get("line"),
-                column=item.get("column") or span.get("column"),
-                rule=item.get("code") or item.get("ruleId") or item.get("rule"),
-                message=item.get("message") or item.get("description"),
-            )
+            finding = self._flat_finding(repo, item)
             if finding is not None:
                 findings.append(finding)
         return findings
@@ -256,6 +265,61 @@ def _normalise_files(repo: Path, files: Sequence[str | Path]) -> list[str]:
     return sorted(result)
 
 
+def _matching_files(
+    selected: list[str],
+    adapter: ExternalAdapter,
+) -> list[str]:
+    return [
+        path
+        for path in selected
+        if Path(path).suffix.lower() in adapter.extensions
+    ]
+
+
+def _decode_output(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+def _run_adapter(
+    adapter: ExternalAdapter,
+    root: Path,
+    matching: list[str],
+    execute: Runner,
+    timeout: float | None,
+    result: ExternalResult,
+) -> None:
+    if not adapter.available():
+        result.errors.append(
+            f"{adapter.name}: executable `{adapter.executable_name()}` is not installed"
+        )
+        return
+    try:
+        completed = execute(
+            adapter.build_command(matching),
+            root,
+            timeout if timeout is not None else adapter.timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - optional adapter must be non-fatal
+        result.errors.append(f"{adapter.name}: {exc}")
+        return
+    stdout = _decode_output(getattr(completed, "stdout", ""))
+    stderr = _decode_output(getattr(completed, "stderr", ""))
+    if not stdout and stderr:
+        result.errors.append(f"{adapter.name}: {stderr.strip()[:300]}")
+        return
+    try:
+        result.findings.extend(adapter.parse(stdout, root))
+    except ExternalAdapterError as exc:
+        result.errors.append(str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001 - never trust external output shape
+        result.errors.append(f"{adapter.name}: {exc}")
+        return
+    result.adapters_run.append(adapter.name)
+
+
 def run_external_linters(
     repo: str | Path,
     files: Sequence[str | Path],
@@ -274,52 +338,16 @@ def run_external_linters(
     result = ExternalResult(files=selected)
     if not selected:
         return result
-    chosen = list(adapters) if adapters is not None else [
-        OxlintAdapter(),
-        EslintAdapter(),
-    ]
+    chosen = (
+        list(adapters)
+        if adapters is not None
+        else [OxlintAdapter(), EslintAdapter()]
+    )
     execute = runner or _default_runner
     for adapter in chosen:
-        matching = [
-            path
-            for path in selected
-            if Path(path).suffix.lower() in adapter.extensions
-        ]
-        if not matching:
-            continue
-        if not adapter.available():
-            result.errors.append(
-                f"{adapter.name}: executable `{adapter.executable_name()}` is not installed"
-            )
-            continue
-        command = adapter.build_command(matching)
-        try:
-            completed = execute(
-                command,
-                root,
-                timeout if timeout is not None else adapter.timeout,
-            )
-        except Exception as exc:  # noqa: BLE001 - optional adapter must be non-fatal
-            result.errors.append(f"{adapter.name}: {exc}")
-            continue
-        stdout = getattr(completed, "stdout", "") or ""
-        stderr = getattr(completed, "stderr", "") or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", errors="replace")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="replace")
-        if not stdout and stderr:
-            result.errors.append(f"{adapter.name}: {stderr.strip()[:300]}")
-            continue
-        try:
-            result.findings.extend(adapter.parse(stdout, root))
-        except ExternalAdapterError as exc:
-            result.errors.append(str(exc))
-            continue
-        except Exception as exc:  # noqa: BLE001 - never trust external output shape
-            result.errors.append(f"{adapter.name}: {exc}")
-            continue
-        result.adapters_run.append(adapter.name)
+        matching = _matching_files(selected, adapter)
+        if matching:
+            _run_adapter(adapter, root, matching, execute, timeout, result)
     return result
 
 

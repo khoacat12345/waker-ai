@@ -157,6 +157,9 @@ class RunState:
     phase_started_ts: float | None = None
     phase_elapsed: dict[str, float] = field(default_factory=dict)
     phase_status: str | None = None
+    phase_statuses: dict[str, str] = field(default_factory=dict)
+    phase_started_at: dict[str, float] = field(default_factory=dict)
+    phase_completed_at: dict[str, float] = field(default_factory=dict)
     phase_timeout_reason: str | None = None
     adapter: str = "generic"
     model: str | None = None
@@ -188,6 +191,56 @@ class RunState:
     started_ts: float = field(default_factory=time.time)
     ended_ts: float | None = None
 
+    def __post_init__(self) -> None:
+        """Normalise phase maps and migrate old run.json files.
+
+        v2.3.1 added the per-phase maps. Old states only had the singular
+        ``phase_id`` / ``phase_status`` pair, so mirror that pair into the new
+        maps instead of dropping the active phase.
+        """
+        self.phase_statuses = dict(self.phase_statuses or {})
+        self.phase_started_at = dict(self.phase_started_at or {})
+        self.phase_completed_at = dict(self.phase_completed_at or {})
+        if not self.phase_id:
+            return
+        if self.phase_id not in self.phase_statuses and self.phase_status:
+            self.phase_statuses[self.phase_id] = self.phase_status
+        if (
+            self.phase_id not in self.phase_started_at
+            and self.phase_started_ts is not None
+        ):
+            self.phase_started_at[self.phase_id] = self.phase_started_ts
+        if self.phase_status is None and self.phase_id in self.phase_statuses:
+            self.phase_status = self.phase_statuses[self.phase_id]
+
+    def phase_status_for(self, phase_id: str) -> str:
+        """Return a phase status, falling back to legacy fields."""
+        status = self.phase_statuses.get(phase_id)
+        if status:
+            return status
+        if self.phase_id == phase_id and self.phase_status:
+            return self.phase_status
+        return "pending"
+
+    def mark_phase(
+        self,
+        phase_id: str,
+        status: str,
+        *,
+        started_at: float | None = None,
+        completed_at: float | None = None,
+    ) -> None:
+        """Update the per-phase map and the active-phase compatibility mirror."""
+        self.phase_statuses[phase_id] = status
+        if started_at is not None:
+            self.phase_started_at[phase_id] = started_at
+        if completed_at is not None:
+            self.phase_completed_at[phase_id] = completed_at
+        elif status != "completed":
+            self.phase_completed_at.pop(phase_id, None)
+        if self.phase_id == phase_id:
+            self.phase_status = status
+
     @property
     def elapsed(self) -> float:
         end = self.ended_ts if self.ended_ts is not None else time.time()
@@ -196,9 +249,17 @@ class RunState:
     def phase_elapsed_for(self, phase_id: str, now: float | None = None) -> float:
         """Elapsed seconds for a phase, including its live clock when active."""
         elapsed = float(self.phase_elapsed.get(phase_id, 0.0))
-        if self.phase_id == phase_id and self.phase_started_ts is not None:
+        started = self.phase_started_ts
+        if (
+            started is None
+            and self.ended_ts is None
+            and self.phase_id == phase_id
+            and self.phase_status_for(phase_id) == "running"
+        ):
+            started = self.phase_started_at.get(phase_id)
+        if self.phase_id == phase_id and started is not None:
             timestamp = time.time() if now is None else now
-            elapsed += max(0.0, timestamp - self.phase_started_ts)
+            elapsed += max(0.0, timestamp - started)
         return elapsed
 
     def task_objects(self) -> list[Task]:

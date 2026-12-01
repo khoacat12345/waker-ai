@@ -47,6 +47,48 @@ def _bar(done: int, total: int, width: int = 320) -> str:
     )
 
 
+def _test_display(test: dict[str, Any]) -> tuple[str, str]:
+    test_exit = test.get("exit_code")
+    if test.get("skipped"):
+        return "SKIPPED", "ok" if test_exit == 0 else "muted"
+    if test_exit is None:
+        return "\u2014", "muted"
+    return ("PASS", "ok") if test_exit == 0 else ("FAIL", "bad")
+
+
+def _task_row(task: Task, record: dict[str, Any]) -> str:
+    status = record.get("status", "pending")
+    evidence = record.get("evidence") or {}
+    files = ", ".join((evidence.get("files") or [])[:3]) or "\u2014"
+    gate = evidence.get("gate") or "\u2014"
+    message = evidence.get("message") or ""
+    badge = {
+        "done": "DONE",
+        "failed": "FAIL",
+        "pending": "PENDING",
+        "blocked": "BLOCKED",
+    }.get(status, "PENDING")
+    return (
+        "<tr>"
+        f'<td><span class="badge {status}">{badge}</span></td>'
+        f"<td><b>{_esc(task.id)}</b></td>"
+        f"<td>{_esc(task.desc)}</td>"
+        f"<td class=mono>{_esc(files)}</td>"
+        f"<td class=mono>{_esc(gate)}</td>"
+        f"<td class=muted>{_esc(message)}</td>"
+        "</tr>"
+    )
+
+
+def _history_rows(history: list[dict[str, Any]] | None) -> str:
+    return "".join(
+        f"<tr><td>{_esc(item.get('kick'))}</td><td><b>{_esc(item.get('label'))}</b></td>"
+        f"<td>{_esc(item.get('task_done', '\u2014'))}/{_esc(item.get('total', '\u2014'))}</td>"
+        f"<td>{_esc(item.get('test_exit', '\u2014'))}</td></tr>"
+        for item in (history or [])[-12:][::-1]
+    )
+
+
 def render_html(
     state: RunState,
     ledger: dict[str, Any],
@@ -57,39 +99,11 @@ def render_html(
     records = ledger.get("tasks", {})
     done = sum(1 for record in records.values() if record.get("status") == "done")
     total = len(tasks)
-    test = ledger.get("test", {})
-    test_exit = test.get("exit_code")
-    test_label = "SKIPPED" if test.get("skipped") else ("PASS" if test_exit == 0 else ("FAIL" if test_exit is not None else "—"))
-    test_class = "ok" if test_exit == 0 else ("bad" if test_exit is not None else "muted")
-
-    rows = []
-    for task in tasks:
-        record = records.get(task.id, {})
-        status = record.get("status", "pending")
-        evidence = record.get("evidence") or {}
-        files = ", ".join((evidence.get("files") or [])[:3]) or "—"
-        gate = evidence.get("gate") or "—"
-        message = evidence.get("message") or ""
-        badge = {"done": "DONE", "failed": "FAIL", "pending": "PENDING", "blocked": "BLOCKED"}.get(status, "PENDING")
-        rows.append(
-            "<tr>"
-            f'<td><span class="badge {status}">{badge}</span></td>'
-            f"<td><b>{_esc(task.id)}</b></td>"
-            f"<td>{_esc(task.desc)}</td>"
-            f"<td class=mono>{_esc(files)}</td>"
-            f"<td class=mono>{_esc(gate)}</td>"
-            f"<td class=muted>{_esc(message)}</td>"
-            "</tr>"
-        )
-
-    history_rows = "".join(
-        f"<tr><td>{_esc(item.get('kick'))}</td><td><b>{_esc(item.get('label'))}</b></td>"
-        f"<td>{_esc(item.get('task_done', '—'))}/{_esc(item.get('total', '—'))}</td>"
-        f"<td>{_esc(item.get('test_exit', '—'))}</td></tr>"
-        for item in (history or [])[-12:][::-1]
-    )
-
+    test_label, test_class = _test_display(ledger.get("test", {}))
+    rows = [_task_row(task, records.get(task.id, {})) for task in tasks]
+    history_rows = _history_rows(history)
     meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
+
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">{meta}
 <title>waker · {_esc(state.run_id)}</title>

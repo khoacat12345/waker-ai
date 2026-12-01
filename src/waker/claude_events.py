@@ -51,32 +51,46 @@ def _sum_usage(usage: dict) -> int:
     return total
 
 
+def _apply_session(info: ClaudeTurnInfo, event: dict) -> None:
+    session_id = event.get("session_id")
+    if session_id and not info.session_id:
+        info.session_id = str(session_id)
+
+
+def _apply_assistant(info: ClaudeTurnInfo, event: dict) -> None:
+    message = event.get("message") or {}
+    for part in message.get("content") or []:
+        if isinstance(part, dict) and part.get("type") == "text":
+            info.text += str(part.get("text") or "")
+
+
+def _apply_result(info: ClaudeTurnInfo, event: dict) -> None:
+    try:
+        info.cost_usd = float(event.get("total_cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        info.cost_usd = 0.0
+    info.tokens = _sum_usage(event.get("usage") or {})
+    info.is_error = bool(event.get("is_error")) or event.get("subtype") == "error"
+    if not info.text:
+        info.text = str(event.get("result") or "")
+
+
+def _has_permission_denial(event: dict) -> bool:
+    blob = json.dumps(event, ensure_ascii=False).lower()
+    return "permission" in blob and (
+        "denied" in blob or "not allowed" in blob or "requires approval" in blob
+    )
+
+
 def extract_info(events: list[dict]) -> ClaudeTurnInfo:
     info = ClaudeTurnInfo()
     for event in events:
-        session_id = event.get("session_id")
-        if session_id and not info.session_id:
-            info.session_id = str(session_id)
-
+        _apply_session(info, event)
         kind = event.get("type")
         if kind == "assistant":
-            message = event.get("message") or {}
-            for part in message.get("content") or []:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    info.text += str(part.get("text") or "")
+            _apply_assistant(info, event)
         elif kind == "result":
-            try:
-                info.cost_usd = float(event.get("total_cost_usd") or 0.0)
-            except (TypeError, ValueError):
-                info.cost_usd = 0.0
-            info.tokens = _sum_usage(event.get("usage") or {})
-            info.is_error = bool(event.get("is_error")) or event.get("subtype") == "error"
-            if not info.text:
-                info.text = str(event.get("result") or "")
-
-        blob = json.dumps(event, ensure_ascii=False).lower()
-        if "permission" in blob and (
-            "denied" in blob or "not allowed" in blob or "requires approval" in blob
-        ):
+            _apply_result(info, event)
+        if _has_permission_denial(event):
             info.permission_denied = True
     return info

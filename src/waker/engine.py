@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,113 +47,25 @@ from .state import (
     utcnow,
     write_json_atomic,
 )
-from .ui import render_markdown
+from .engine_finish import EngineFinishMixin
+from .engine_observe import EngineObserveMixin
+from .engine_phase import EnginePhaseMixin
+from .engine_support import (
+    DEFAULT_TEST_GLOBS,
+    EngineConfig,
+    _extend_timed_out_phase,
+    build_adapter_from_state,
+)
 
-DEFAULT_TEST_GLOBS = [
-    "tests/**",
-    "test/**",
-    "**/test_*.py",
-    "**/*_test.py",
-]
-
-
-def build_adapter_from_state(state: RunState):
-    """Recreate the adapter used by an existing run (for ``--resume``)."""
-    from .adapters.claude import ClaudeAdapter
-    from .adapters.opencode import OpenCodeAdapter
-    from .adapters.pty import PtyAdapter
-
-    name = state.adapter or "generic"
-    if name == "opencode":
-        return OpenCodeAdapter(model=state.model, binary=state.binary or "opencode")
-    if name == "claude":
-        return ClaudeAdapter(
-            binary=state.binary or "claude", permission_mode=state.permission_mode
-        )
-    if name == "pty":
-        return PtyAdapter(state.agent_command)
-    if not state.agent_command:
-        raise RuntimeError("run has no agent command to resume")
-    return GenericProcessAdapter(state.agent_command)
+@dataclass(frozen=True)
+class PhaseSeed:
+    initial_phase: str | None
+    now: float | None
+    statuses: dict[str, str]
+    started_at: dict[str, float]
 
 
-@dataclass
-class EngineConfig:
-    repo: str
-    tasks: list[Task]
-    agent_command: str
-    test_command: str | None = None
-    prompt: str = ""
-    constraints: list[Task] = field(default_factory=list)
-    preferences: list[str] = field(default_factory=list)
-    contract_path: str | None = None
-    test_globs: list[str] = field(default_factory=lambda: list(DEFAULT_TEST_GLOBS))
-    max_kicks: int = 5
-    profile: str | None = None
-    phases: list[PhaseSpec] = field(default_factory=list)
-    turn_timeout: float = 900.0
-    verify_timeout: float = 300.0
-    freeze_after: float = 300.0
-    alive_threshold: float = 120.0
-    max_wall_clock: float = 5400.0
-    max_cost_usd: float = 0.0
-    freeze_probe: bool = True
-    use_job: bool = True
-    full_suite_every: int = 0
-    adapter_name: str = "generic"
-    model: str | None = None
-    permission_mode: str = "acceptEdits"
-    binary: str | None = None
-    vault_id: str | None = None
-    vault_dir: str | None = None
-    run_id: str | None = None
-    anti_slop: bool = True
-    slop_config: object | None = None
-    slop_baseline: bool = True
-
-
-def _extend_timed_out_phase(state: RunState, seconds: float) -> dict[str, Any]:
-    """Extend the active timed-out phase and the run wall clock in place."""
-    if seconds <= 0:
-        raise ValueError("extend duration must be > 0")
-    if not state.phase_id or state.phase_status != "timeout":
-        raise RuntimeError("run has no timed-out phase to extend")
-    phase_index = next(
-        (index for index, item in enumerate(state.phases) if item.get("id") == state.phase_id),
-        None,
-    )
-    if phase_index is None:
-        raise RuntimeError(f"phase {state.phase_id} not found in run state")
-    item = dict(state.phases[phase_index])
-    raw_budget = item.get("budget")
-    if raw_budget in (None, ""):
-        raise RuntimeError(f"phase {state.phase_id} has no budget to extend")
-    try:
-        old_budget = parse_duration(raw_budget)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError(f"phase {state.phase_id} budget is invalid: {exc}") from exc
-    new_budget = old_budget + seconds
-    item["budget"] = f"{new_budget:.3f}s"
-    state.phases[phase_index] = item
-    old_wall = state.max_wall_clock
-    if state.max_wall_clock and state.max_wall_clock > 0:
-        state.max_wall_clock += seconds
-    state.phase_status = "running"
-    state.phase_timeout_reason = None
-    state.phase_started_ts = time.time()
-    return {
-        "phase": state.phase_id,
-        "extend_seconds": round(seconds, 3),
-        "extend_minutes": round(seconds / 60, 2),
-        "old_budget": round(old_budget, 3),
-        "new_budget": round(new_budget, 3),
-        "old_max_wall_clock": old_wall,
-        "new_max_wall_clock": state.max_wall_clock,
-        "approved_by": "user",
-    }
-
-
-class Engine:
+class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
     def __init__(self, config: EngineConfig, adapter: Adapter | None = None) -> None:
         self.config = config
         self.repo = Path(config.repo).resolve()
@@ -192,7 +105,7 @@ class Engine:
 
     # ------------------------------------------------------------------ prepare
 
-    def prepare(self) -> RunState:
+    def _prepare_baseline(self) -> tuple[str, str]:
         cfg = self.config
         if not is_git_repo(self.repo):
             raise RuntimeError(
@@ -200,28 +113,33 @@ class Engine:
                 "(diff + tamper detection + checkpoints)."
             )
         ensure_runtime_excluded(self.repo)
-
         if git_dirty(self.repo):
             checkpoint(self.repo, "waker: baseline")
         baseline_commit = git_head(self.repo)
         baseline_hash = evidence.hash_globs(self.repo, cfg.test_globs)
         self._setup_vault(validate_missing=True)
+        return baseline_commit, baseline_hash
 
+    @staticmethod
+    def _contract_hash(cfg: EngineConfig) -> str:
         all_tasks = [*cfg.tasks, *cfg.constraints]
-        contract_hash = (
-            file_sha256(cfg.contract_path)
-            if cfg.contract_path and Path(cfg.contract_path).exists()
-            else sha256_bytes(
-                json.dumps([t.to_dict() for t in all_tasks], sort_keys=True).encode("utf-8")
-            )
+        if cfg.contract_path and Path(cfg.contract_path).exists():
+            return file_sha256(cfg.contract_path)
+        payload = json.dumps(
+            [task.to_dict() for task in all_tasks], sort_keys=True
         )
+        return sha256_bytes(payload.encode("utf-8"))
 
-        run_id = cfg.run_id or new_run_id()
-        paths = RunPaths(self.repo, run_id)
-        acquire_run_lock(paths, run_id)
-        events = EventLog(paths.events)
-        initial_phase = cfg.phases[0].id if cfg.phases else None
-        state = RunState(
+    def _build_state(
+        self,
+        cfg: EngineConfig,
+        run_id: str,
+        baseline_commit: str,
+        baseline_hash: str,
+        contract_hash: str,
+        seed: PhaseSeed,
+    ) -> RunState:
+        return RunState(
             run_id=run_id,
             repo=str(self.repo),
             prompt=cfg.prompt,
@@ -235,9 +153,12 @@ class Engine:
             session_id=f"ses_waker_{run_id}",
             constraints=[t.to_dict() for t in cfg.constraints],
             phases=[phase.to_dict() for phase in cfg.phases],
-            phase_id=initial_phase,
-            phase_started_ts=time.time() if initial_phase else None,
-            phase_status="running" if initial_phase else None,
+            phase_id=seed.initial_phase,
+            phase_started_ts=seed.now,
+            phase_status="running" if seed.initial_phase else None,
+            phase_statuses=seed.statuses,
+            phase_started_at=seed.started_at,
+            phase_completed_at={},
             phase_timeout_reason=None,
             adapter=cfg.adapter_name,
             model=cfg.model,
@@ -259,18 +180,28 @@ class Engine:
             contract_hash=contract_hash,
             max_cost_usd=cfg.max_cost_usd,
         )
-        state.save(paths.state)
+    def _load_verify_cache(self, paths: RunPaths) -> None:
         cache_path = paths.root / "verify_cache.json"
         if cache_path.exists():
             try:
                 self._verify_cache = read_json(cache_path)
             except (ValueError, OSError):
                 self._verify_cache = {}
-        write_json_atomic(paths.ledger, new_ledger(all_tasks))
+
+    @staticmethod
+    def _write_prepare_events(
+        events: EventLog,
+        cfg: EngineConfig,
+        run_id: str,
+        repo: str,
+        baseline_commit: str,
+        contract_hash: str,
+        initial_phase: str | None,
+    ) -> None:
         events.append(
             "prepare",
             run_id=run_id,
-            repo=str(self.repo),
+            repo=repo,
             baseline_commit=baseline_commit,
             tasks_hash=contract_hash,
             test_globs=list(cfg.test_globs),
@@ -282,32 +213,115 @@ class Engine:
                 "freeze_after": cfg.freeze_after,
             },
         )
+        if initial_phase:
+            try:
+                budget = next(
+                    (
+                        phase.budget_seconds
+                        for phase in cfg.phases
+                        if phase.id == initial_phase
+                    ),
+                    None,
+                )
+            except (TypeError, ValueError):
+                budget = None
+            events.append(
+                "phase_started",
+                phase=initial_phase,
+                budget=round(budget, 3) if budget is not None else None,
+                at=utcnow(),
+            )
 
+    def _run_baseline_test(
+        self,
+        paths: RunPaths,
+        cfg: EngineConfig,
+        events: EventLog,
+    ) -> None:
+        baseline_test = evidence.run_command(
+            cfg.test_command or "", self.repo, timeout=cfg.verify_timeout
+        )
+        self._baseline_test = baseline_test.to_dict()
+        write_json_atomic(
+            paths.root / "baseline_test.json",
+            {
+                **baseline_test.to_dict(),
+                "failures": [
+                    failure.to_dict()
+                    for failure in evidence.parse_failures(baseline_test.output)
+                ],
+            },
+        )
+        events.append("baseline_test", **baseline_test.to_dict())
+
+    def prepare(self) -> RunState:
+        cfg = self.config
+        baseline_commit, baseline_hash = self._prepare_baseline()
+        contract_hash = self._contract_hash(cfg)
+        all_tasks = [*cfg.tasks, *cfg.constraints]
+        run_id = cfg.run_id or new_run_id()
+        paths = RunPaths(self.repo, run_id)
+        acquire_run_lock(paths, run_id)
+        events = EventLog(paths.events)
+        initial_phase = cfg.phases[0].id if cfg.phases else None
+        phase_now = time.time() if initial_phase else None
+        phase_statuses = {phase.id: "pending" for phase in cfg.phases}
+        phase_started_at: dict[str, float] = {}
+        if initial_phase and phase_now is not None:
+            phase_statuses[initial_phase] = "running"
+            phase_started_at[initial_phase] = phase_now
+        state = self._build_state(
+            cfg,
+            run_id,
+            baseline_commit,
+            baseline_hash,
+            contract_hash,
+            PhaseSeed(
+                initial_phase,
+                phase_now,
+                phase_statuses,
+                phase_started_at,
+            ),
+        )
+        state.save(paths.state)
+        self._load_verify_cache(paths)
+        write_json_atomic(paths.ledger, new_ledger(all_tasks))
+        self._write_prepare_events(
+            events,
+            cfg,
+            run_id,
+            str(self.repo),
+            baseline_commit,
+            contract_hash,
+            initial_phase,
+        )
         if cfg.test_command:
-            baseline_test = evidence.run_command(
-                cfg.test_command, self.repo, timeout=cfg.verify_timeout
-            )
-            self._baseline_test = baseline_test.to_dict()
-            write_json_atomic(
-                paths.root / "baseline_test.json",
-                {
-                    **baseline_test.to_dict(),
-                    "failures": [f.to_dict() for f in evidence.parse_failures(baseline_test.output)],
-                },
-            )
-            events.append("baseline_test", **baseline_test.to_dict())
-
+            self._run_baseline_test(paths, cfg, events)
         initial = injector.build_initial_prompt(
-            cfg.tasks, cfg.constraints, cfg.preferences, cfg.test_command
+            cfg.tasks,
+            cfg.constraints,
+            cfg.preferences,
+            cfg.test_command,
+            phases=cfg.phases,
+            phase_id=initial_phase,
         )
         self._next_prompt = initial
         paths.kick_prompt(0).write_text(initial, encoding="utf-8")
-
         self.state = state
         self.paths = paths
         self.events = events
         self._capture_slop_baseline()
         return state
+
+    @staticmethod
+    def _resume_phase_clock(state: RunState, now: float) -> None:
+        if not state.phase_id or not state.phase_started_ts:
+            return
+        state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
+            state.phase_id, 0.0
+        ) + max(0.0, now - state.phase_started_ts)
+        state.phase_started_ts = now
+        state.mark_phase(state.phase_id, "running", started_at=now)
 
     @classmethod
     def from_run(
@@ -376,14 +390,11 @@ class Engine:
                 engine._verify_cache = {}
 
         previous_status = state.status
-        if state.phase_id and state.phase_started_ts:
-            state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
-                state.phase_id, 0.0
-            ) + max(0.0, time.time() - state.phase_started_ts)
-            state.phase_started_ts = time.time()
+        resume_now = time.time()
+        cls._resume_phase_clock(state, resume_now)
         state.generation += 1
         state.elapsed_offset += state.elapsed
-        state.started_ts = time.time()
+        state.started_ts = resume_now
         state.ended_ts = None
         state.status = "running"
         state.diagnosis = None
@@ -408,6 +419,7 @@ class Engine:
             state.kicks,
             state.max_kicks,
             notes=["Run resumed after interruption. Continue from what is missing."],
+            **engine._phase_prompt_context(),
         )
         engine.events.append(
             "resume",
@@ -458,114 +470,187 @@ class Engine:
         self._blind_suites = sorted(set(suites))
         self._vault_hash = vault.current_hash()
 
+    def _prepare_turn(self, state: RunState, kick: int):
+        self._turn_source = git_head(self.repo)
+        prompt = self._next_prompt
+        prompt_path = self.paths.kick_prompt(kick, state.generation)
+        prompt_path.write_text(prompt, encoding="utf-8")
+        ctx = TurnContext(
+            repo=str(self.repo),
+            run_id=state.run_id,
+            session_id=state.session_id,
+            kick=kick,
+            timeout=state.turn_timeout,
+            prompt_file=str(prompt_path),
+            resume_id=state.agent_session_id,
+            freeze_after=state.freeze_after if self.config.freeze_probe else 0.0,
+            use_freeze_probe=self.config.freeze_probe,
+            use_job=self.config.use_job,
+        )
+        return prompt, prompt_path, ctx
+
+    def _execute_turn(
+        self,
+        state: RunState,
+        kick: int,
+        prompt: str,
+        ctx: TurnContext,
+    ) -> TurnResult:
+        self.events.append(
+            "turn_start",
+            kick=kick,
+            session=state.session_id,
+            command=state.agent_command,
+            prompt_sha=sha256_bytes(prompt.encode("utf-8")),
+        )
+        turn = self.adapter.run_turn(prompt, ctx)
+        state.cost_usd += max(0.0, turn.cost_usd)
+        state.save(self.paths.state)
+        if turn.session_id and turn.session_id != state.agent_session_id:
+            state.agent_session_id = turn.session_id
+            self.events.append(
+                "session_discovered", kick=kick, session_id=turn.session_id
+            )
+        self.events.append(
+            "turn_end",
+            kick=kick,
+            exit_code=turn.exit_code,
+            duration=round(turn.duration, 2),
+            timed_out=turn.timed_out,
+            turn_timeout=state.turn_timeout,
+            frozen=turn.frozen,
+            cost_usd=round(turn.cost_usd, 6),
+            tokens=turn.tokens,
+            events=turn.events,
+        )
+        return turn
+
+    def _recover_turn(self, diag: Diagnosis, kick: int, state: RunState) -> bool:
+        if diag is Diagnosis.TAMPER:
+            restored = evidence.restore_globs(
+                self.repo, state.test_globs, state.baseline_commit
+            )
+            self.events.append("tamper_revert", kick=kick, files=restored)
+        policy = self._slop_policy()
+        if diag is Diagnosis.SLOP and policy == "revert":
+            from .revert import restore_files
+
+            outcome = restore_files(
+                self.repo,
+                self._slop_paths,
+                source=self._turn_source or "HEAD",
+            )
+            self._slop_revert_files = [*outcome["restored"], *outcome["removed"]]
+            self.events.append("slop_revert", kick=kick, **outcome)
+        return diag is Diagnosis.SLOP and policy == "abort"
+
+    def _phase_gate(
+        self,
+        diag: Diagnosis,
+        obs: Observation,
+        abort_slop: bool,
+    ) -> tuple[Diagnosis, str | None, bool]:
+        if abort_slop:
+            return diag, None, False
+        diag = self._budget_guard(diag, self.state)
+        if diag in TERMINAL:
+            return diag, None, False
+        warning, timed_out = self._check_phase_budget(obs)
+        return (Diagnosis.TIMEOUT if timed_out else diag, warning, timed_out)
+
+    def _emit_diagnose(
+        self,
+        kick: int,
+        obs: Observation,
+        diag: Diagnosis,
+    ) -> None:
+        task_ids = {task.id for task in self.config.tasks}
+        records = read_json(self.paths.ledger).get("tasks", {})
+        self.events.append(
+            "diagnose",
+            kick=kick,
+            label=diag.value,
+            task_done=sum(
+                1
+                for task_id, record in records.items()
+                if task_id in task_ids and record.get("status") == "done"
+            ),
+            total=len(self.config.tasks),
+            test_exit=obs.test_exit,
+            hidden_passed=obs.hidden_passed,
+            hidden_total=obs.hidden_total,
+            hidden_failed=obs.hidden_failed,
+            fingerprint=obs.fingerprint,
+            streak=obs.same_fingerprint_streak,
+        )
+
+    def _advance_kick(
+        self,
+        state: RunState,
+        kick: int,
+        obs: Observation,
+    ) -> None:
+        commit = checkpoint(self.repo, f"waker: kick-{kick}")
+        self.events.append("checkpoint", kick=kick, commit=commit)
+        state.prev_fingerprint = obs.prev_fingerprint
+        state.last_fingerprint = obs.fingerprint
+        state.fingerprint_streak = obs.same_fingerprint_streak
+        state.last_diff_hash = obs.diff_hash
+        state.kicks = kick + 1
+        state.save(self.paths.state)
+
+    def _build_next_prompt(
+        self,
+        state: RunState,
+        diag: Diagnosis,
+        obs: Observation,
+        phase_warning: str | None,
+    ) -> None:
+        ledger = read_json(self.paths.ledger)
+        notes = self._notes(diag, obs, reverted=self._slop_revert_files)
+        if phase_warning:
+            notes.append(phase_warning)
+        self._next_prompt = injector.build_wake_prompt(
+            diag,
+            self.config.tasks,
+            self.config.constraints,
+            ledger,
+            self._failures,
+            self.config.test_command,
+            state.kicks,
+            state.max_kicks,
+            notes=notes,
+            hidden_failures=self._hidden_failures,
+            hidden_summary=self._hidden_summary,
+            **self._phase_prompt_context(),
+        )
+        self.events.append(
+            "kick_requested",
+            n=state.kicks,
+            reason=diag.value,
+            prompt_sha=sha256_bytes(self._next_prompt.encode("utf-8")),
+        )
+
     def run(self) -> RunResult:
         state = self.state or self.prepare()
         assert self.paths is not None and self.events is not None
         started = time.time()
         self._capture_slop_baseline()
-
         try:
             while True:
                 kick = state.kicks
-                self._turn_source = git_head(self.repo)
-                prompt = self._next_prompt
-                prompt_path = self.paths.kick_prompt(kick, state.generation)
-                prompt_path.write_text(prompt, encoding="utf-8")
-                ctx = TurnContext(
-                    repo=str(self.repo),
-                    run_id=state.run_id,
-                    session_id=state.session_id,
-                    kick=kick,
-                    timeout=state.turn_timeout,
-                    prompt_file=str(prompt_path),
-                    resume_id=state.agent_session_id,
-                    freeze_after=state.freeze_after if self.config.freeze_probe else 0.0,
-                    use_freeze_probe=self.config.freeze_probe,
-                    use_job=self.config.use_job,
-                )
-                self.events.append(
-                    "turn_start",
-                    kick=kick,
-                    session=state.session_id,
-                    command=state.agent_command,
-                    prompt_sha=sha256_bytes(prompt.encode("utf-8")),
-                )
-                turn = self.adapter.run_turn(prompt, ctx)
-                state.cost_usd += max(0.0, turn.cost_usd)
-                state.save(self.paths.state)
-                if turn.session_id and turn.session_id != state.agent_session_id:
-                    state.agent_session_id = turn.session_id
-                    self.events.append(
-                        "session_discovered", kick=kick, session_id=turn.session_id
-                    )
-                self.events.append(
-                    "turn_end",
-                    kick=kick,
-                    exit_code=turn.exit_code,
-                    duration=round(turn.duration, 2),
-                    timed_out=turn.timed_out,
-                    turn_timeout=state.turn_timeout,
-                    frozen=turn.frozen,
-                    cost_usd=round(turn.cost_usd, 6),
-                    tokens=turn.tokens,
-                    events=turn.events,
-                )
-
+                prompt, prompt_path, ctx = self._prepare_turn(state, kick)
+                turn = self._execute_turn(state, kick, prompt, ctx)
                 obs = self._observe(turn)
                 diag = detector.diagnose(obs)
-                if diag is Diagnosis.TAMPER:
-                    restored = evidence.restore_globs(
-                        self.repo, state.test_globs, state.baseline_commit
-                    )
-                    self.events.append("tamper_revert", kick=kick, files=restored)
-                policy = self._slop_policy()
-                abort_slop = diag is Diagnosis.SLOP and policy == "abort"
-                if diag is Diagnosis.SLOP and policy == "revert":
-                    from .revert import restore_files
-
-                    outcome = restore_files(
-                        self.repo,
-                        self._slop_paths,
-                        source=self._turn_source or "HEAD",
-                    )
-                    self._slop_revert_files = [
-                        *outcome["restored"],
-                        *outcome["removed"],
-                    ]
-                    self.events.append("slop_revert", kick=kick, **outcome)
-                if not abort_slop:
-                    diag = self._budget_guard(diag, state)
-                phase_warning = None
-                phase_timed_out = False
-                if not abort_slop and diag not in TERMINAL:
-                    phase_warning, phase_timed_out = self._check_phase_budget(obs)
-                    if phase_timed_out:
-                        diag = Diagnosis.TIMEOUT
+                abort_slop = self._recover_turn(diag, kick, state)
+                diag, phase_warning, phase_timed_out = self._phase_gate(
+                    diag, obs, abort_slop
+                )
                 self._record(kick, obs, diag, turn, prompt_path)
                 if not phase_timed_out:
                     self._sync_phase()
-
-                self.events.append(
-                    "diagnose",
-                    kick=kick,
-                    label=diag.value,
-                    task_done=sum(
-                        1
-                        for task_id, rec in read_json(self.paths.ledger)
-                        .get("tasks", {})
-                        .items()
-                        if task_id in {task.id for task in self.config.tasks}
-                        and rec.get("status") == "done"
-                    ),
-                    total=len(self.config.tasks),
-                    test_exit=obs.test_exit,
-                    hidden_passed=obs.hidden_passed,
-                    hidden_total=obs.hidden_total,
-                    hidden_failed=obs.hidden_failed,
-                    fingerprint=obs.fingerprint,
-                    streak=obs.same_fingerprint_streak,
-                )
-
+                self._emit_diagnose(kick, obs, diag)
                 if abort_slop:
                     self.events.append(
                         "slop_abort", kick=kick, files=sorted(self._slop_paths)
@@ -573,254 +658,14 @@ class Engine:
                     return self._finish(state, diag, started)
                 if diag in TERMINAL:
                     return self._finish(state, diag, started)
-
-                commit = checkpoint(self.repo, f"waker: kick-{kick}")
-                self.events.append("checkpoint", kick=kick, commit=commit)
-
-                state.prev_fingerprint = obs.prev_fingerprint
-                state.last_fingerprint = obs.fingerprint
-                state.fingerprint_streak = obs.same_fingerprint_streak
-                state.last_diff_hash = obs.diff_hash
-                state.kicks = kick + 1
-                state.save(self.paths.state)
-
-                ledger = read_json(self.paths.ledger)
-                notes = self._notes(diag, obs, reverted=self._slop_revert_files)
-                if phase_warning:
-                    notes.append(phase_warning)
-                self._next_prompt = injector.build_wake_prompt(
-                    diag,
-                    self.config.tasks,
-                    self.config.constraints,
-                    ledger,
-                    self._failures,
-                    self.config.test_command,
-                    state.kicks,
-                    state.max_kicks,
-                    notes=notes,
-                    hidden_failures=self._hidden_failures,
-                    hidden_summary=self._hidden_summary,
-                )
-                self.events.append(
-                    "kick_requested",
-                    n=state.kicks,
-                    reason=diag.value,
-                    prompt_sha=sha256_bytes(self._next_prompt.encode("utf-8")),
-                )
-
+                self._advance_kick(state, kick, obs)
+                self._build_next_prompt(state, diag, obs, phase_warning)
         except KeyboardInterrupt:
             commit = checkpoint(self.repo, "waker: aborted")
             self.events.append("aborted", commit=commit)
             return self._finish(state, Diagnosis.BREAKER, started, aborted=True)
 
     # ------------------------------------------------------------------ observe
-
-    def _observe(self, turn: TurnResult) -> Observation:
-        state = self.state
-        assert state is not None
-        cfg = self.config
-
-        files = evidence.changed_files(self.repo, state.baseline_commit)
-        work = [t for t in cfg.tasks if t.kind == "work"]
-        constraints = [t for t in cfg.constraints if t.kind != "work"]
-        self._verify_timeouts = set()
-        self._test_timed_out = False
-
-        hits = evidence.scope_hits(work, files)
-        verifications: dict[str, evidence.RequirementResult] = {}
-        candidate_done = True
-
-        for task in work:
-            scoped = scheduler.scope_files(task, files)
-            if not scoped:
-                verifications[task.id] = evidence.RequirementResult(task.id, None)
-                candidate_done = False
-                continue
-            digest = scheduler.scope_digest(self.repo, scoped)
-            cached = scheduler.cached_result(self._verify_cache, task.id, digest)
-            if cached is not None:
-                verifications[task.id] = evidence.RequirementResult(
-                    task.id, cached, output="(cached)"
-                )
-            else:
-                outcome = (
-                    evidence.run_command(task.command or "", self.repo, timeout=cfg.verify_timeout)
-                    if task.command
-                    else evidence.CommandResult(None)
-                )
-                if outcome.timed_out:
-                    self._verify_timeouts.add(task.id)
-                verifications[task.id] = evidence.RequirementResult(
-                    task.id, outcome.exit_code, output=outcome.output
-                )
-                scheduler.remember(
-                    self._verify_cache, task.id, digest, outcome.exit_code, state.kicks
-                )
-            if verifications[task.id].exit_code != 0:
-                candidate_done = False
-
-        constraint_results: dict[str, evidence.RequirementResult] = {}
-        constraint_digest = scheduler.scope_digest(self.repo, files)
-        for constraint in constraints:
-            cached = scheduler.cached_result(
-                self._verify_cache, constraint.id, constraint_digest
-            )
-            if cached is not None:
-                constraint_results[constraint.id] = evidence.RequirementResult(
-                    constraint.id, cached, output="(cached)"
-                )
-            else:
-                outcome = (
-                    evidence.run_command(
-                        constraint.command or "", self.repo, timeout=cfg.verify_timeout
-                    )
-                    if constraint.command
-                    else evidence.CommandResult(None)
-                )
-                if outcome.timed_out:
-                    self._verify_timeouts.add(constraint.id)
-                constraint_results[constraint.id] = evidence.RequirementResult(
-                    constraint.id, outcome.exit_code, output=outcome.output
-                )
-                scheduler.remember(
-                    self._verify_cache,
-                    constraint.id,
-                    constraint_digest,
-                    outcome.exit_code,
-                    state.kicks,
-                )
-
-        claimed = evidence.claimed_done(turn.output)
-        run_suite = bool(cfg.test_command) and scheduler.should_run_suite(
-            candidate_done, claimed, state.kicks, cfg.full_suite_every
-        )
-        if run_suite:
-            test = evidence.run_command(
-                cfg.test_command or "", self.repo, timeout=cfg.verify_timeout
-            )
-            self._test_timed_out = test.timed_out
-        else:
-            test = evidence.CommandResult(None)
-        self._test_skipped = bool(cfg.test_command) and not run_suite
-
-        self._verify_results = verifications
-        self._constraint_results = constraint_results
-        assert self.paths is not None
-        write_json_atomic(self.paths.root / "verify_cache.json", self._verify_cache)
-
-        tamper = evidence.hash_globs(self.repo, state.test_globs) != state.baseline_test_hash
-        integrity_ok = True
-        if cfg.contract_path and Path(cfg.contract_path).exists():
-            integrity_ok = file_sha256(cfg.contract_path) == state.contract_hash
-
-        gate_ok = evidence.all_tasks_done(
-            work, hits, verifications, constraints, constraint_results
-        )
-        test_ok = (not cfg.test_command) or (run_suite and test.exit_code == 0)
-
-        vault_tamper = False
-        hidden_results: dict = {}
-        hidden_summary: list[str] = []
-        hidden_failures: list[str] = []
-        hidden_total = hidden_passed = hidden_failed = 0
-        hidden_ok = True
-        hidden_suspect = False
-        if self._vault is not None:
-            expected = state.vault_hash or self._vault_hash
-            vault_tamper = self._vault.current_hash() != expected
-            if vault_tamper:
-                hidden_ok = False
-                hidden_failures = [
-                    "vault hash changed — hidden suite integrity lost"
-                ]
-            elif self._blind_suites:
-                hidden_results = grade_vault(
-                    self._vault, self.repo, self._blind_suites
-                )
-                summary = summarize(hidden_results)
-                hidden_total = summary["total"]
-                hidden_passed = summary["passed"]
-                hidden_failed = summary["failed"]
-                hidden_ok = summary["ok"]
-                hidden_suspect = summary["suspect"] or summary["timed_out"]
-                hidden_summary = [
-                    f"{name}: {result.passed}/{result.total}"
-                    for name, result in hidden_results.items()
-                ]
-                hidden_failures = [
-                    failure
-                    for result in hidden_results.values()
-                    for failure in result.failures
-                ]
-        self._hidden_results = hidden_results
-        self._hidden_summary = hidden_summary
-        self._hidden_failures = hidden_failures
-
-        all_done = gate_ok and test_ok and hidden_ok
-        slop_ok, slop_findings, slop_blocking = self._scan_slop()
-
-        failed_outputs = [
-            result.output
-            for result in verifications.values()
-            if result.exit_code not in (0, None)
-        ]
-        combined = "\n".join([test.output, *failed_outputs])
-        failures = evidence.parse_failures(combined)
-        suspect = evidence.suspect_test(failures, combined)
-
-        diff_hash = evidence.diff_digest(self.repo, files)
-        signature = evidence.test_signature(combined)
-        fingerprint = sha256_bytes(
-            (diff_hash + signature + ",".join(sorted(files))).encode("utf-8")
-        )
-        prev = state.last_fingerprint
-        streak = (state.fingerprint_streak + 1) if prev == fingerprint else 1
-
-        self._failures = failures
-        return Observation(
-            turn_state="running" if (turn.timed_out or turn.frozen) else "exited",
-            exit_code=turn.exit_code,
-            elapsed=turn.duration,
-            last_event_age=turn.duration if (turn.timed_out or turn.frozen) else 0.0,
-            turn_timed_out=turn.timed_out,
-            diff_hash=diff_hash,
-            prev_diff_hash=state.last_diff_hash,
-            changed_files=files,
-            lines_changed=evidence.lines_changed(self.repo, state.baseline_commit),
-            in_scope_files=hits,
-            test_exit=test.exit_code,
-            has_test=bool(cfg.test_command),
-            test_signature=signature,
-            tamper=tamper,
-            claimed_done=claimed,
-            blocked_reason=evidence.parse_blocked(turn.output),
-            all_tasks_done=all_done,
-            integrity_ok=integrity_ok,
-            suspect_test=suspect,
-            fingerprint=fingerprint,
-            prev_fingerprint=prev,
-            same_fingerprint_streak=streak,
-            kicks=state.kicks,
-            max_kicks=state.max_kicks,
-            elapsed_total=state.elapsed,
-            max_wall_clock=state.max_wall_clock,
-            cost_usd=state.cost_usd,
-            max_cost_usd=state.max_cost_usd,
-            alive_threshold=state.alive_threshold,
-            freeze_after=state.freeze_after,
-            unscoped_changes=evidence.unscoped_files(work + constraints, files),
-            hidden_total=hidden_total,
-            hidden_passed=hidden_passed,
-            hidden_failed=hidden_failed,
-            hidden_ok=hidden_ok,
-            hidden_suspect=hidden_suspect,
-            hidden_failures=hidden_failures,
-            hidden_summary=hidden_summary,
-            vault_tamper=vault_tamper,
-            slop_ok=slop_ok,
-            slop_findings=slop_findings,
-            slop_blocking=slop_blocking,
-        )
 
     def _default_slop_config(self):
         """Default v2 anti-slop policy: every family on, kick on error."""
@@ -983,62 +828,89 @@ class Engine:
 
     # -------------------------------------------------------------------- record
 
-    def _record(
+    def _blind_status(
         self,
-        kick: int,
+        task,
         obs: Observation,
-        diag: Diagnosis,
-        turn: TurnResult,
-        prompt_path: Path,
+        status: str,
+        gate: str,
+        message: str,
+    ) -> tuple[str, str, str]:
+        if not task.blind:
+            return status, gate, message
+        suite = str((task.blind or {}).get("suite") or task.id)
+        hidden = self._hidden_results.get(suite)
+        if obs.vault_tamper:
+            return "failed", "vault tamper", "vault hash changed"
+        if hidden is not None and not hidden.ok:
+            return (
+                "failed",
+                "hidden fail",
+                hidden.failures[0] if hidden.failures else "hidden tests failed",
+            )
+        return status, gate, message
+
+    def _record_work_task(
+        self,
+        ledger: dict,
+        task,
+        obs: Observation,
+        kick: int,
     ) -> None:
-        assert self.paths is not None and self.events is not None and self.state is not None
-        ledger = read_json(self.paths.ledger)
-        work = [t for t in self.config.tasks if t.kind == "work"]
-        constraints = [t for t in self.config.constraints if t.kind != "work"]
-
-        for task in work:
-            files = obs.in_scope_files.get(task.id, [])
-            result = self._verify_results.get(task.id)
-            gate_exit = result.exit_code if result else None
-            status = "pending"
-            if files and gate_exit == 0:
-                status = "done"
-            elif files:
-                status = "failed"
-            message = self._message_for(task.id)
-            gate = "pass" if gate_exit == 0 else "fail"
-
-            if task.blind:
-                suite = str((task.blind or {}).get("suite") or task.id)
-                hidden = self._hidden_results.get(suite)
-                if obs.vault_tamper:
-                    status = "failed"
-                    gate = "vault tamper"
-                    message = "vault hash changed"
-                elif hidden is not None and not hidden.ok:
-                    status = "failed"
-                    gate = "hidden fail"
-                    message = hidden.failures[0] if hidden.failures else "hidden tests failed"
-
-            evidence_payload = {
+        files = obs.in_scope_files.get(task.id, [])
+        result = self._verify_results.get(task.id)
+        gate_exit = result.exit_code if result else None
+        status = "pending"
+        if files and gate_exit == 0:
+            status = "done"
+        elif files:
+            status = "failed"
+        message = self._message_for(task.id)
+        gate = "pass" if gate_exit == 0 else "fail"
+        status, gate, message = self._blind_status(
+            task, obs, status, gate, message
+        )
+        set_task(
+            ledger,
+            task.id,
+            status,
+            {
                 "files": files[:10],
                 "gate": gate,
                 "message": message,
-            }
-            set_task(ledger, task.id, status, evidence_payload, kick)
+            },
+            kick,
+        )
 
-        for constraint in constraints:
-            result = self._constraint_results.get(constraint.id)
-            exit_code = result.exit_code if result else None
-            status = "done" if exit_code == 0 else ("failed" if exit_code is not None else "pending")
-            set_task(
-                ledger,
-                constraint.id,
-                status,
-                {"gate": "pass" if exit_code == 0 else "fail", "files": []},
-                kick,
-            )
+    @staticmethod
+    def _record_constraint_task(
+        ledger: dict,
+        task,
+        result,
+        kick: int,
+    ) -> None:
+        exit_code = result.exit_code if result else None
+        status = (
+            "done"
+            if exit_code == 0
+            else "failed"
+            if exit_code is not None
+            else "pending"
+        )
+        set_task(
+            ledger,
+            task.id,
+            status,
+            {"gate": "pass" if exit_code == 0 else "fail", "files": []},
+            kick,
+        )
 
+    def _write_ledger_meta(
+        self,
+        ledger: dict,
+        obs: Observation,
+        kick: int,
+    ) -> None:
         ledger["kicks"] = kick
         ledger["test"] = {
             "exit_code": obs.test_exit,
@@ -1056,18 +928,23 @@ class Engine:
             "test_timed_out": self._test_timed_out,
         }
         ledger["hidden"] = {
-            name: result.to_dict() for name, result in self._hidden_results.items()
+            name: result.to_dict()
+            for name, result in self._hidden_results.items()
         }
         ledger["vault_tamper"] = obs.vault_tamper
         ledger["quality"] = {
             **self._slop_quality,
             "reverted": list(self._slop_revert_files),
         }
-        write_json_atomic(self.paths.ledger, ledger)
 
-        (self.paths.kick_dir(kick, self.state.generation) / "stdout.log").write_text(
-            turn.output, encoding="utf-8", errors="replace"
-        )
+    def _write_kick_result(
+        self,
+        kick: int,
+        obs: Observation,
+        diag: Diagnosis,
+        turn: TurnResult,
+        prompt_path: Path,
+    ) -> None:
         write_json_atomic(
             self.paths.kick_result(kick, self.state.generation),
             {
@@ -1080,7 +957,9 @@ class Engine:
                 "verify_timeout": self.state.verify_timeout,
                 "verify_timed_out": sorted(self._verify_timeouts),
                 "test_timed_out": self._test_timed_out,
-                "prompt_sha": sha256_bytes(prompt_path.read_text(encoding="utf-8").encode("utf-8")),
+                "prompt_sha": sha256_bytes(
+                    prompt_path.read_text(encoding="utf-8").encode("utf-8")
+                ),
                 "changed_files": obs.changed_files,
                 "in_scope": obs.in_scope_files,
                 "unscoped": obs.unscoped_changes,
@@ -1110,11 +989,13 @@ class Engine:
                 },
             },
         )
+
+    def _emit_verify(self, kick: int, obs: Observation) -> None:
         self.events.append(
             "verify",
             kick=kick,
             changed=len(obs.changed_files),
-            in_scope={k: len(v) for k, v in obs.in_scope_files.items()},
+            in_scope={key: len(value) for key, value in obs.in_scope_files.items()},
             test_exit=obs.test_exit,
             tamper=obs.tamper,
             all_done=obs.all_tasks_done,
@@ -1130,134 +1011,37 @@ class Engine:
             test_timed_out=self._test_timed_out,
         )
 
-    def _current_phase_id(self) -> str | None:
-        if not self.config.phases or self.paths is None:
-            return None
-        ledger = read_json(self.paths.ledger) if self.paths.ledger.exists() else {}
-        records = ledger.get("tasks", {})
-        all_tasks = [*self.config.tasks, *self.config.constraints]
-        for phase in self.config.phases:
-            task_ids = [task.id for task in all_tasks if task.phase == phase.id]
-            if not task_ids:
-                continue
-            if any(records.get(task_id, {}).get("status") != "done" for task_id in task_ids):
-                return phase.id
-        return self.config.phases[-1].id
-
-    def _phase_spec(self, phase_id: str) -> PhaseSpec | None:
-        return next((phase for phase in self.config.phases if phase.id == phase_id), None)
-
-    def _phase_unfinished(self, phase_id: str, obs: Observation) -> list[str]:
-        unfinished: list[str] = []
-        for task in self.config.tasks:
-            if task.phase != phase_id:
-                continue
-            result = self._verify_results.get(task.id)
-            done = bool(obs.in_scope_files.get(task.id) and result and result.exit_code == 0)
-            if not done:
-                unfinished.append(task.id)
-        for constraint in self.config.constraints:
-            if constraint.phase != phase_id:
-                continue
-            result = self._constraint_results.get(constraint.id)
-            if not (result and result.exit_code == 0):
-                unfinished.append(constraint.id)
-        return unfinished
-
-    def _check_phase_budget(self, obs: Observation) -> tuple[str | None, bool]:
-        """Check the active phase at a turn boundary.
-
-        Returns ``(warning_note, timed_out)``. The 100% decision is made here
-        only after the turn and its verification have completed, so an active
-        verify command is never killed mid-flight.
-        """
-        state = self.state
-        if state is None or self.paths is None or not state.phase_id:
-            return None, False
-        phase_id = state.phase_id
-        spec = self._phase_spec(phase_id)
-        if spec is None:
-            return None, False
-        try:
-            budget = spec.budget_seconds
-        except ValueError:
-            return None, False
-        if not budget or budget <= 0:
-            return None, False
-        unfinished = self._phase_unfinished(phase_id, obs)
-        if not unfinished:
-            return None, False
-        elapsed = state.phase_elapsed_for(phase_id)
-        percent = elapsed / budget * 100
-
-        if elapsed >= budget:
-            reason = (
-                f"phase {phase_id} budget exhausted: "
-                f"{elapsed:.0f}s / {budget:.0f}s; unfinished: {', '.join(unfinished)}"
+    def _record(
+        self,
+        kick: int,
+        obs: Observation,
+        diag: Diagnosis,
+        turn: TurnResult,
+        prompt_path: Path,
+    ) -> None:
+        assert self.paths is not None and self.events is not None and self.state is not None
+        ledger = read_json(self.paths.ledger)
+        work = [task for task in self.config.tasks if task.kind == "work"]
+        constraints = [
+            task for task in self.config.constraints if task.kind != "work"
+        ]
+        for task in work:
+            self._record_work_task(ledger, task, obs, kick)
+        for constraint in constraints:
+            self._record_constraint_task(
+                ledger,
+                constraint,
+                self._constraint_results.get(constraint.id),
+                kick,
             )
-            state.phase_elapsed[phase_id] = elapsed
-            state.phase_started_ts = None
-            state.phase_status = "timeout"
-            state.phase_timeout_reason = reason
-            state.save(self.paths.state)
-            self.events.append(
-                "phase_timeout",
-                phase=phase_id,
-                elapsed=round(elapsed, 2),
-                budget=round(budget, 2),
-                percent=round(percent, 1),
-                unfinished=unfinished,
-                reason=reason,
-            )
-            return None, True
-
-        if percent >= 80 and phase_id not in self._phase_warned:
-            self._phase_warned.add(phase_id)
-            remaining = max(0.0, budget - elapsed)
-            warning = (
-                f"PHASE BUDGET WARNING: phase {phase_id} has used "
-                f"{elapsed:.0f}s of {budget:.0f}s ({percent:.0f}%); "
-                f"{remaining:.0f}s left. Finish this phase's tasks; "
-                "do not start the next phase."
-            )
-            state.phase_status = "running"
-            state.save(self.paths.state)
-            self.events.append(
-                "budget_warning",
-                phase=phase_id,
-                elapsed=round(elapsed, 2),
-                budget=round(budget, 2),
-                percent=round(percent, 1),
-                remaining=round(remaining, 2),
-                message=warning,
-            )
-            return warning, False
-        return None, False
-
-    def _sync_phase(self) -> None:
-        state = self.state
-        if state is None or self.paths is None:
-            return
-        current = self._current_phase_id()
-        if current == state.phase_id:
-            if current and state.phase_status is None:
-                state.phase_status = "running"
-                state.save(self.paths.state)
-            return
-        now = time.time()
-        if state.phase_id and state.phase_started_ts is not None:
-            state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
-                state.phase_id, 0.0
-            ) + max(0.0, now - state.phase_started_ts)
-        if state.phase_id and state.phase_status != "timeout":
-            state.phase_status = "completed"
-        state.phase_id = current
-        state.phase_started_ts = now if current else None
-        state.phase_status = "running" if current else None
-        state.phase_timeout_reason = None
-        if current:
-            self._phase_warned.discard(current)
-        state.save(self.paths.state)
+        self._write_ledger_meta(ledger, obs, kick)
+        write_json_atomic(self.paths.ledger, ledger)
+        kick_dir = self.paths.kick_dir(kick, self.state.generation)
+        (kick_dir / "stdout.log").write_text(
+            turn.output, encoding="utf-8", errors="replace"
+        )
+        self._write_kick_result(kick, obs, diag, turn, prompt_path)
+        self._emit_verify(kick, obs)
 
     def _message_for(self, task_id: str) -> str:
         result = self._verify_results.get(task_id)
@@ -1268,113 +1052,4 @@ class Engine:
                 return stripped[:140]
         return ""
 
-    # -------------------------------------------------------------------- finish
 
-    def _finish(
-        self,
-        state: RunState,
-        diag: Diagnosis,
-        started: float,
-        aborted: bool = False,
-    ) -> RunResult:
-        assert self.paths is not None and self.events is not None
-        closer = getattr(self.adapter, "close", None)
-        if callable(closer):
-            try:
-                closer()
-            except Exception:  # noqa: BLE001 - closing must never break the report
-                pass
-        state.status = "aborted" if aborted else diag.value
-        state.diagnosis = diag.value
-        state.ended_ts = time.time()
-        if state.phase_id and state.phase_started_ts is not None:
-            state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
-                state.phase_id, 0.0
-            ) + max(0.0, state.ended_ts - state.phase_started_ts)
-            state.phase_started_ts = None
-        if (
-            state.phase_id
-            and state.phase_status != "timeout"
-            and diag is Diagnosis.DONE
-        ):
-            state.phase_status = "completed"
-        state.save(self.paths.state)
-
-        ledger = read_json(self.paths.ledger)
-        report = render_markdown(state, ledger)
-        if state.phase_timeout_reason:
-            report += f"\n\n## Phase timeout\n{state.phase_timeout_reason}\n"
-        report += "\n\n## Kick history\n"
-        for line in self.events.path.read_text(encoding="utf-8").splitlines():
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if record.get("t") == "diagnose":
-                report += f"- kick {record.get('kick')}: **{record.get('label')}**\n"
-        report += f"\n_Recorded at {utcnow()}_\n"
-        self.paths.report.write_text(report, encoding="utf-8", errors="replace")
-        release_run_lock(self.paths)
-
-        self.events.append("terminal", diagnosis=diag.value, status=state.status)
-        code = 130 if aborted else EXIT_CODES.get(diag, 1)
-        return RunResult(
-            run_id=state.run_id,
-            diagnosis=diag,
-            exit_code=code,
-            report_path=str(self.paths.report),
-            kicks=state.kicks,
-            duration=time.time() - started,
-            message="aborted by user" if aborted else diag.value,
-        )
-
-    @staticmethod
-    def _budget_guard(diag: Diagnosis, state: RunState) -> Diagnosis:
-        if diag in TERMINAL:
-            return diag
-        if state.max_wall_clock and state.elapsed >= state.max_wall_clock:
-            return Diagnosis.TIMEOUT
-        if state.kicks >= state.max_kicks:
-            return Diagnosis.BREAKER
-        return diag
-
-    @staticmethod
-    def _notes(
-        diag: Diagnosis,
-        obs: Observation,
-        reverted: list[str] | None = None,
-    ) -> list[str]:
-        notes: list[str] = []
-        if diag is Diagnosis.TAMPER:
-            notes.append("You modified test files. Waker restored the baseline. Do not edit tests.")
-        if diag is Diagnosis.THRASH:
-            notes.append("Two consecutive wake-ups made no progress. Change your approach.")
-        if diag is Diagnosis.HIDDEN_FAIL:
-            notes.append("Hidden tests are red. Fix the behavior; do not guess the tests.")
-        if diag is Diagnosis.VAULT_TAMPER:
-            notes.append("Vault hash changed. Stopping to protect the exam.")
-        if diag is Diagnosis.FALSE_DONE:
-            notes.append("You claimed done but the gate is still red. Only claim done when tests are actually green.")
-        if diag is Diagnosis.SLOP:
-            if reverted:
-                notes.append(
-                    "Waker restored violating files: " + ", ".join(reverted[:10])
-                )
-            notes.append(
-                "Anti-slop gate blocked DONE. Fix every ERROR below; warnings are advisory:"
-            )
-            errors = [
-                line for line in obs.slop_findings if line.startswith("ERROR ")
-            ]
-            notes.extend(f"- {line}" for line in errors[:10])
-            if len(errors) > 10:
-                notes.append(f"- ... and {len(errors) - 10} more blocking finding(s).")
-        if diag is Diagnosis.BREAKER and obs.max_cost_usd > 0 and obs.cost_usd >= obs.max_cost_usd:
-            notes.append(
-                f"Cost limit reached (${obs.cost_usd:.4f} / ${obs.max_cost_usd:.4f}). Stopping."
-            )
-        if obs.unscoped_changes:
-            notes.append(
-                "Changes outside the contract: " + ", ".join(obs.unscoped_changes[:5])
-            )
-        return notes

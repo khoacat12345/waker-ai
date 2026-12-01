@@ -105,6 +105,90 @@ def _suppress_finding(
     return None
 
 
+def _comment_finding(
+    text: str,
+    path: str,
+    number: int,
+    config: AntiSlopConfig,
+) -> Finding | None:
+    if config.ban_placeholder_comments and _PLACEHOLDER_RE.search(text):
+        return make_finding(
+            "COMMENT003",
+            config,
+            path,
+            number,
+            1,
+            "Placeholder/apologetic comment instead of finished code.",
+            "Implement the behavior or remove the comment.",
+        )
+    if config.ban_step_comments and _STEP_RE.match(text):
+        return make_finding(
+            "COMMENT002",
+            config,
+            path,
+            number,
+            1,
+            "Step/section comment suggests the function needs splitting.",
+            "Extract each step into a named helper.",
+            confidence="likely",
+        )
+    if config.ban_obvious_comments and _OBVIOUS_RE.match(text):
+        return make_finding(
+            "COMMENT001",
+            config,
+            path,
+            number,
+            1,
+            "Comment restates what the code already says.",
+            "Explain why or remove it; rename the code instead.",
+            confidence="likely",
+        )
+    if _TODO_RE.search(text) and not re.search(r"#\d+|@\w+|20\d\d", text):
+        return make_finding(
+            "COMMENT004",
+            config,
+            path,
+            number,
+            1,
+            "TODO/FIXME/HACK has no owner, ticket, or date.",
+            "Attach an owner/ticket or remove the note.",
+            confidence="likely",
+        )
+    return None
+
+
+def _stub_findings(
+    tree: ast.Module,
+    path: str,
+    config: AntiSlopConfig,
+) -> list[Finding]:
+    policy = config.stub_policy
+    if policy == "off":
+        return []
+    severity = "error" if policy == "error" else "warning"
+    findings: list[Finding] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name.startswith("test_") or not _is_stub(node):
+            continue
+        finding = make_finding(
+            "STUB001",
+            config,
+            path,
+            node.lineno,
+            node.col_offset + 1,
+            f"Function `{node.name}` is a stub (`pass`/`...`/NotImplementedError).",
+            "Implement the function or mark it abstract/protocol-only.",
+            end_line=getattr(node, "end_lineno", None),
+            confidence="certain",
+            severity=severity,
+        )
+        if finding:
+            findings.append(finding)
+    return findings
+
+
 def comment_findings(
     tree: ast.Module,
     path: str,
@@ -116,85 +200,17 @@ def comment_findings(
         text = raw.lstrip("#").strip()
         if not text or text.startswith("!"):
             continue
-        lowered = text.lower()
-
         suppression = _suppress_finding(path, number, raw, config)
         if suppression:
             findings.append(suppression)
             continue
-
-        if lowered.startswith(("waker:", "type:", "pyright:", "noqa", "pytest:", "safety:")):
+        lowered = text.lower()
+        if lowered.startswith(
+            ("waker:", "type:", "pyright:", "noqa", "pytest:", "safety:")
+        ):
             continue
-
-        finding: Finding | None = None
-        if config.ban_placeholder_comments and _PLACEHOLDER_RE.search(text):
-            finding = make_finding(
-                "COMMENT003",
-                config,
-                path,
-                number,
-                1,
-                "Placeholder/apologetic comment instead of finished code.",
-                "Implement the behavior or remove the comment.",
-            )
-        elif config.ban_step_comments and _STEP_RE.match(text):
-            finding = make_finding(
-                "COMMENT002",
-                config,
-                path,
-                number,
-                1,
-                "Step/section comment suggests the function needs splitting.",
-                "Extract each step into a named helper.",
-                confidence="likely",
-            )
-        elif config.ban_obvious_comments and _OBVIOUS_RE.match(text):
-            finding = make_finding(
-                "COMMENT001",
-                config,
-                path,
-                number,
-                1,
-                "Comment restates what the code already says.",
-                "Explain why or remove it; rename the code instead.",
-                confidence="likely",
-            )
-        elif _TODO_RE.search(text) and not re.search(r"#\d+|@\w+|20\d\d", text):
-            finding = make_finding(
-                "COMMENT004",
-                config,
-                path,
-                number,
-                1,
-                "TODO/FIXME/HACK has no owner, ticket, or date.",
-                "Attach an owner/ticket or remove the note.",
-                confidence="likely",
-            )
+        finding = _comment_finding(text, path, number, config)
         if finding:
             findings.append(finding)
-
-    policy = config.stub_policy
-    if policy != "off":
-        severity = "error" if policy == "error" else "warning"
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if node.name.startswith("test_"):
-                continue
-            if not _is_stub(node):
-                continue
-            finding = make_finding(
-                "STUB001",
-                config,
-                path,
-                node.lineno,
-                node.col_offset + 1,
-                f"Function `{node.name}` is a stub (`pass`/`...`/NotImplementedError).",
-                "Implement the function or mark it abstract/protocol-only.",
-                end_line=getattr(node, "end_lineno", None),
-                confidence="certain",
-                severity=severity,
-            )
-            if finding:
-                findings.append(finding)
+    findings.extend(_stub_findings(tree, path, config))
     return findings

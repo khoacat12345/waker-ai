@@ -26,6 +26,14 @@ def events(repo: Path, run_id: str) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def phase_events(repo: Path, run_id: str) -> list[dict]:
+    return [
+        record
+        for record in events(repo, run_id)
+        if record.get("t") in {"phase_started", "phase_completed"}
+    ]
+
+
 def config(repo: Path, tasks: list[Task], mode: str, **kwargs) -> EngineConfig:
     defaults = dict(
         max_kicks=3,
@@ -103,6 +111,148 @@ def test_phase_elapsed_for_includes_active_phase_clock():
     assert state.phase_elapsed_for("P2", now=110.0) == 7.0
 
 
+def test_phase_elapsed_for_uses_started_at_map_when_legacy_clock_is_missing():
+    state = RunState(
+        run_id="phase-map",
+        repo=".",
+        prompt="",
+        agent_command="true",
+        test_command=None,
+        baseline_commit="",
+        baseline_test_hash="",
+        test_globs=[],
+        started_at="now",
+        tasks=[],
+        session_id="ses_phase",
+        phase_id="P1",
+        phase_status="running",
+        phase_statuses={"P1": "running"},
+        phase_started_at={"P1": 100.0},
+        phase_elapsed={"P1": 5.0},
+    )
+    assert state.phase_elapsed_for("P1", now=110.0) == 15.0
+
+
+def test_prepare_initializes_all_phase_statuses(repo: Path, tasks: list[Task]):
+    tasks[0].phase = "P1"
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "1h")]
+
+    state = Engine(config(repo, tasks, "lazy", phases=phases)).prepare()
+
+    assert state.phase_id == "P1"
+    assert state.phase_status == "running"
+    assert state.phase_statuses == {"P1": "running", "P2": "pending"}
+    assert state.phase_started_at == {"P1": state.phase_started_ts}
+    assert state.phase_completed_at == {}
+
+
+def test_phase_completion_survives_transition(repo: Path, tasks: list[Task]):
+    tasks[0].phase = "P1"
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "1h")]
+
+    result = Engine(
+        config(repo, tasks, "lazy", max_kicks=0, phases=phases)
+    ).run()
+
+    assert result.diagnosis is Diagnosis.BREAKER
+    state = RunState.load(RunPaths(repo, result.run_id).state)
+    assert state.phase_id == "P2"
+    assert state.phase_status == "running"
+    assert state.phase_statuses == {"P1": "completed", "P2": "running"}
+    assert "P1" in state.phase_completed_at
+    assert "P1" in state.phase_started_at
+    assert "P2" in state.phase_started_at
+    assert "P2" not in state.phase_completed_at
+
+
+def test_two_phase_run_keeps_both_completed_phases(repo: Path, tasks: list[Task]):
+    tasks[0].phase = "P1"
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "1h")]
+
+    result = Engine(config(repo, tasks, "lazy", phases=phases)).run()
+
+    assert result.diagnosis is Diagnosis.DONE
+    state = RunState.load(RunPaths(repo, result.run_id).state)
+    assert state.phase_status == "completed"
+    assert state.phase_statuses == {"P1": "completed", "P2": "completed"}
+    assert set(state.phase_completed_at) == {"P1", "P2"}
+    assert state.phase_completed_at["P1"] <= state.phase_started_at["P2"]
+    assert state.phase_elapsed["P1"] >= 0
+    assert state.phase_elapsed["P2"] >= 0
+    report = RunPaths(repo, result.run_id).report.read_text(encoding="utf-8")
+    assert "| P1 Core | completed |" in report
+    assert "| P2 Docs | completed |" in report
+    assert "- phase P1: completed" in report
+    assert "- phase P2: completed" in report
+
+
+def test_finish_done_requires_current_phase_tasks_to_be_done(repo: Path, tasks: list[Task]):
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P2", "Docs", "1h")]
+    engine = Engine(config(repo, tasks, "lazy", phases=phases))
+    state = engine.prepare()
+
+    engine._finish(state, Diagnosis.DONE, time.time())
+
+    saved = RunState.load(RunPaths(repo, state.run_id).state)
+    assert saved.phase_statuses["P2"] == "running"
+    assert "P2" not in saved.phase_completed_at
+
+
+def test_phase_prompts_include_current_and_completed_context(repo: Path, tasks: list[Task]):
+    tasks[0].phase = "P1"
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "2h")]
+    result = Engine(config(repo, tasks, "lazy", phases=phases)).run()
+
+    assert result.diagnosis is Diagnosis.DONE
+    paths = RunPaths(repo, result.run_id)
+    initial = paths.kick_prompt(0).read_text(encoding="utf-8")
+    wake = paths.kick_prompt(1).read_text(encoding="utf-8")
+
+    assert "CURRENT PHASE: P1 - Core" in initial
+    assert "PHASE BUDGET: 1h" in initial
+    assert "PHASE SCOPE TASKS: T1" in initial
+    assert "Do not start next phase work" in initial
+    assert "- T2:" not in initial
+
+    assert "PHASE: P2 - Docs (running)" in wake
+    assert "COMPLETED PHASES: P1 (T1)" in wake
+    assert "REMAINING:" in wake
+    assert "PENDING IN CURRENT PHASE: T2" in wake
+    assert "Do not start next phase work" in wake
+    assert "- T1:" not in wake
+
+
+def test_phase_lifecycle_events_are_ordered_and_unique(repo: Path, tasks: list[Task]):
+    tasks[0].phase = "P1"
+    tasks[1].phase = "P2"
+    phases = [PhaseSpec("P1", "Core", "1h"), PhaseSpec("P2", "Docs", "2h")]
+
+    result = Engine(config(repo, tasks, "lazy", phases=phases)).run()
+
+    assert result.diagnosis is Diagnosis.DONE
+    phase_log = phase_events(repo, result.run_id)
+    assert [(record["t"], record["phase"]) for record in phase_log] == [
+        ("phase_started", "P1"),
+        ("phase_completed", "P1"),
+        ("phase_started", "P2"),
+        ("phase_completed", "P2"),
+    ]
+    assert all("at" in record for record in phase_log)
+    started = [record for record in phase_log if record["t"] == "phase_started"]
+    assert started[0]["budget"] == 3600
+    assert started[1]["budget"] == 7200
+    completed = [record for record in phase_log if record["t"] == "phase_completed"]
+    assert completed[0]["tasks"] == ["T1"]
+    assert completed[1]["tasks"] == ["T2"]
+    assert all(record["elapsed"] >= 0 for record in completed)
+    assert phase_log.index(completed[0]) < phase_log.index(started[1])
+
+
 def test_phase_budget_timeout_stops_before_next_phase(repo: Path, tasks: list[Task]):
     for task in tasks:
         task.phase = "P1"
@@ -120,12 +270,19 @@ def test_phase_budget_timeout_stops_before_next_phase(repo: Path, tasks: list[Ta
     state = RunState.load(RunPaths(repo, result.run_id).state)
     assert state.phase_id == "P1"
     assert state.phase_status == "timeout"
+    assert state.phase_statuses["P1"] == "timeout"
+    assert "P1" not in state.phase_completed_at
     assert "T2" in (state.phase_timeout_reason or "")
     timeout_event = next(
         record for record in events(repo, result.run_id) if record.get("t") == "phase_timeout"
     )
     assert timeout_event["phase"] == "P1"
     assert "T2" in timeout_event["unfinished"]
+    phase_log = phase_events(repo, result.run_id)
+    assert [(record["t"], record["phase"]) for record in phase_log] == [
+        ("phase_started", "P1"),
+    ]
+    assert not any(record["t"] == "phase_completed" for record in phase_log)
     assert not any(
         record.get("t") == "turn_start" and record.get("kick") == 1
         for record in events(repo, result.run_id)
@@ -149,7 +306,7 @@ def test_phase_budget_warning_is_emitted_and_injected(repo: Path, tasks: list[Ta
     assert warnings
     assert warnings[0]["phase"] == "P1"
     prompt = RunPaths(repo, result.run_id).kick_prompt(1).read_text(encoding="utf-8")
-    assert "PHASE BUDGET WARNING" in prompt
+    assert prompt.count("PHASE BUDGET WARNING") == 1
 
 
 def test_resume_extend_reopens_timed_out_phase(repo: Path, tasks: list[Task]):
@@ -163,17 +320,24 @@ def test_resume_extend_reopens_timed_out_phase(repo: Path, tasks: list[Task]):
     assert first.diagnosis is Diagnosis.TIMEOUT
     before = RunState.load(RunPaths(repo, first.run_id).state)
     contract_hash = before.contract_hash
+    assert before.phase_statuses["P1"] == "timeout"
+    assert "P1" not in before.phase_completed_at
     old_budget = next(
         phase.budget_seconds for phase in phases if phase.id == "P1"
     )
     old_wall = before.max_wall_clock
 
     resumed = Engine.from_run(repo, first.run_id, extend_seconds=10)
+    assert resumed.state is not None
+    assert resumed.state.phase_statuses["P1"] == "running"
+    assert "P1" not in resumed.state.phase_completed_at
     second = resumed.run()
 
     assert second.diagnosis is Diagnosis.DONE
     state = RunState.load(RunPaths(repo, first.run_id).state)
     assert state.phase_status == "completed"
+    assert state.phase_statuses["P1"] == "completed"
+    assert "P1" in state.phase_completed_at
     assert state.contract_hash == contract_hash
     assert state.max_wall_clock == old_wall + 10
     phase = next(item for item in state.phases if item["id"] == "P1")
@@ -185,6 +349,19 @@ def test_resume_extend_reopens_timed_out_phase(repo: Path, tasks: list[Task]):
     assert extended["phase"] == "P1"
     assert extended["extend_seconds"] == 10
     assert extended["approved_by"] == "user"
+    phase_log = phase_events(repo, first.run_id)
+    p1_started = [
+        record
+        for record in phase_log
+        if record["t"] == "phase_started" and record["phase"] == "P1"
+    ]
+    p1_completed = [
+        record
+        for record in phase_log
+        if record["t"] == "phase_completed" and record["phase"] == "P1"
+    ]
+    assert len(p1_started) == 1
+    assert len(p1_completed) == 1
 
 
 def test_turn_timeout_is_reported_as_timeout(repo: Path, tasks: list[Task]):

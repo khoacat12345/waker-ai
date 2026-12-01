@@ -34,12 +34,52 @@ def test_run_state_roundtrip(tmp_path: Path):
         started_at="now",
         tasks=[],
         session_id="ses_x",
+        phase_id="P1",
+        phase_status="running",
+        phase_statuses={"P1": "running"},
+        phase_started_at={"P1": 100.0},
+        phase_completed_at={"P0": 90.0},
     )
     path = tmp_path / "run.json"
     state.save(path)
     loaded = RunState.load(path)
     assert loaded.run_id == "abcd"
     assert loaded.session_id == "ses_x"
+    assert loaded.phase_statuses == {"P1": "running"}
+    assert loaded.phase_started_at == {"P1": 100.0}
+    assert loaded.phase_completed_at == {"P0": 90.0}
+
+
+def test_run_state_loads_legacy_without_phase_maps(tmp_path: Path):
+    path = tmp_path / "run.json"
+    write_json_atomic(
+        path,
+        {
+            "run_id": "legacy",
+            "repo": str(tmp_path),
+            "prompt": "p",
+            "agent_command": "true",
+            "test_command": None,
+            "baseline_commit": "",
+            "baseline_test_hash": "",
+            "test_globs": [],
+            "started_at": "now",
+            "tasks": [],
+            "session_id": "ses_x",
+            "phase_id": "P1",
+            "phase_started_ts": 100.0,
+            "phase_elapsed": {"P1": 5.0},
+            "phase_status": "running",
+        },
+    )
+
+    loaded = RunState.load(path)
+
+    assert loaded.phase_status_for("P1") == "running"
+    assert loaded.phase_statuses == {"P1": "running"}
+    assert loaded.phase_started_at == {"P1": 100.0}
+    assert loaded.phase_completed_at == {}
+    assert loaded.phase_elapsed_for("P1", now=110.0) == 15.0
 
 
 def test_checkpoint_commits_and_noops(repo: Path):

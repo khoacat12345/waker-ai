@@ -9,86 +9,110 @@ Priority order (deviates from the design table in one place on purpose:
 
 from __future__ import annotations
 
+from typing import Callable
+
 from .models import Diagnosis, Observation
 
 
-def diagnose(obs: Observation) -> Diagnosis:
-    # 1. The exam was edited. This outranks DONE: a tampered test that passes
-    #    looks exactly like success.
-    if obs.vault_tamper:
-        return Diagnosis.VAULT_TAMPER
-    if obs.tamper:
-        return Diagnosis.TAMPER
+def _vault_tamper(obs: Observation) -> bool:
+    return obs.vault_tamper
 
-    # 2. Hard time budgets are terminal and must not be reported as BREAKER.
-    #    A timed-out turn is a timeout even though the child process died while
-    #    the observation wrapper still calls it "running".
-    if obs.turn_timed_out:
-        return Diagnosis.TIMEOUT
-    if obs.max_wall_clock and obs.elapsed_total >= obs.max_wall_clock:
-        return Diagnosis.TIMEOUT
 
-    # 3. Agent is actively working - leave it alone.
-    if obs.turn_state == "running" and obs.last_event_age < obs.alive_threshold:
-        return Diagnosis.ALIVE
+def _tamper(obs: Observation) -> bool:
+    return obs.tamper
 
-    # 4. The agent admitted it is blocked. Stop; do not burn kicks.
-    if obs.blocked_reason:
-        return Diagnosis.BLOCKED
 
-    # 5. Process alive but nothing changed for too long.
-    if obs.turn_state == "running" and obs.last_event_age >= obs.freeze_after:
-        unchanged = obs.prev_diff_hash is None or obs.diff_hash == obs.prev_diff_hash
-        if unchanged:
-            return Diagnosis.FROZEN
+def _timeout(obs: Observation) -> bool:
+    return obs.turn_timed_out or bool(
+        obs.max_wall_clock and obs.elapsed_total >= obs.max_wall_clock
+    )
 
-    # 5. Real success: every task has evidence and the gate is green.
+
+def _alive(obs: Observation) -> bool:
+    return obs.turn_state == "running" and obs.last_event_age < obs.alive_threshold
+
+
+def _blocked(obs: Observation) -> bool:
+    return bool(obs.blocked_reason)
+
+
+def _frozen(obs: Observation) -> bool:
+    if obs.turn_state != "running" or obs.last_event_age < obs.freeze_after:
+        return False
+    return obs.prev_diff_hash is None or obs.diff_hash == obs.prev_diff_hash
+
+
+def _done(obs: Observation) -> bool:
     test_ok = (not obs.has_test) or obs.test_exit == 0
-    if (
+    return (
         obs.all_tasks_done
         and test_ok
         and obs.integrity_ok
         and obs.hidden_ok
         and not obs.slop_blocking
-    ):
-        return Diagnosis.DONE
+    )
 
-    # 5b. Cost guard: never let a retry loop burn the budget.
-    if obs.max_cost_usd > 0 and obs.cost_usd >= obs.max_cost_usd:
-        return Diagnosis.BREAKER
 
-    # 5c. Hidden tests failed, or the hidden suite itself is broken.
-    if obs.hidden_suspect:
-        return Diagnosis.SUSPECT_TEST
-    if obs.hidden_failed > 0:
-        return Diagnosis.HIDDEN_FAIL
+def _cost_breaker(obs: Observation) -> bool:
+    return obs.max_cost_usd > 0 and obs.cost_usd >= obs.max_cost_usd
 
-    # 5d. Anti-slop blockers keep the run alive even when all tests are green.
-    # Tamper, blocked, frozen, and hidden failures deliberately outrank quality.
-    if obs.slop_blocking:
-        return Diagnosis.SLOP
 
-    # 6. Every failure looks like a broken test, not broken code.
-    if obs.suspect_test:
-        return Diagnosis.SUSPECT_TEST
+def _hidden_suspect(obs: Observation) -> bool:
+    return obs.hidden_suspect
 
-    # 7. Agent claimed success while the gate is red.
-    if obs.claimed_done and obs.has_test and obs.test_exit != 0:
-        return Diagnosis.FALSE_DONE
 
-    # 8. Same fingerprint twice in a row: the agent is going in circles.
-    if obs.same_fingerprint_streak >= 2:
-        return Diagnosis.THRASH
+def _hidden_fail(obs: Observation) -> bool:
+    return obs.hidden_failed > 0
 
-    # 9. One stalled kick is not enough to thrash, but worth a nudge.
-    if obs.same_fingerprint_streak >= 1 and obs.elapsed >= obs.stall_after:
-        return Diagnosis.STALL
 
-    # 10. Budget exhausted. Wall-clock exhaustion was handled above as TIMEOUT.
-    if obs.kicks >= obs.max_kicks:
-        return Diagnosis.BREAKER
+def _slop(obs: Observation) -> bool:
+    return obs.slop_blocking
 
-    # 11. Fallback: work remains, keep going.
+
+def _suspect_test(obs: Observation) -> bool:
+    return obs.suspect_test
+
+
+def _false_done(obs: Observation) -> bool:
+    return obs.claimed_done and obs.has_test and obs.test_exit != 0
+
+
+def _thrash(obs: Observation) -> bool:
+    return obs.same_fingerprint_streak >= 2
+
+
+def _stall(obs: Observation) -> bool:
+    return obs.same_fingerprint_streak >= 1 and obs.elapsed >= obs.stall_after
+
+
+def _breaker(obs: Observation) -> bool:
+    return obs.kicks >= obs.max_kicks
+
+
+_CHECKS: tuple[tuple[Callable[[Observation], bool], Diagnosis], ...] = (
+    (_vault_tamper, Diagnosis.VAULT_TAMPER),
+    (_tamper, Diagnosis.TAMPER),
+    (_timeout, Diagnosis.TIMEOUT),
+    (_alive, Diagnosis.ALIVE),
+    (_blocked, Diagnosis.BLOCKED),
+    (_frozen, Diagnosis.FROZEN),
+    (_done, Diagnosis.DONE),
+    (_cost_breaker, Diagnosis.BREAKER),
+    (_hidden_suspect, Diagnosis.SUSPECT_TEST),
+    (_hidden_fail, Diagnosis.HIDDEN_FAIL),
+    (_slop, Diagnosis.SLOP),
+    (_suspect_test, Diagnosis.SUSPECT_TEST),
+    (_false_done, Diagnosis.FALSE_DONE),
+    (_thrash, Diagnosis.THRASH),
+    (_stall, Diagnosis.STALL),
+    (_breaker, Diagnosis.BREAKER),
+)
+
+
+def diagnose(obs: Observation) -> Diagnosis:
+    for predicate, diagnosis in _CHECKS:
+        if predicate(obs):
+            return diagnosis
     return Diagnosis.PARTIAL
 
 

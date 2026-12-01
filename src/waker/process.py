@@ -9,6 +9,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -90,6 +91,87 @@ def _popen_flags() -> int:
     return 0
 
 
+def _notify_listener(on_line: Callable[[str], None] | None, line: str) -> None:
+    if on_line is None:
+        return
+    with suppress(Exception):
+        on_line(line)
+
+
+def _start_reader(
+    proc: subprocess.Popen[str],
+    chunks: list[str],
+    lock: threading.Lock,
+    last_activity: list[float],
+    on_line: Callable[[str], None] | None,
+) -> threading.Thread:
+    def reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                with lock:
+                    chunks.append(line)
+                last_activity[0] = time.time()
+                _notify_listener(on_line, line)
+        except (ValueError, OSError):
+            return
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    return thread
+
+
+def _wait_for_exit(
+    proc: subprocess.Popen[str],
+    started: float,
+    timeout: float,
+    freeze_after: float,
+    probe_interval: float,
+    cwd: str | Path,
+    last_activity: list[float],
+) -> tuple[bool, bool]:
+    baseline = repo_activity(cwd) if freeze_after > 0 else None
+    last_probe = 0.0
+    while proc.poll() is None:
+        now = time.time()
+        if timeout and now - started >= timeout:
+            return True, False
+        if (
+            freeze_after > 0
+            and now - last_activity[0] >= freeze_after
+            and now - last_probe >= probe_interval
+        ):
+            current = repo_activity(cwd)
+            last_probe = now
+            if current == baseline:
+                return False, True
+            baseline = current
+        time.sleep(0.1)
+    return False, False
+
+
+def _cleanup_process(
+    proc: subprocess.Popen[str],
+    thread: threading.Thread,
+    job: WinJob | None,
+    timed_out: bool,
+    frozen: bool,
+) -> None:
+    if (timed_out or frozen) and proc.poll() is None:
+        kill_tree(proc.pid, job)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc.pid, job)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:  # pragma: no cover - stubborn child
+            pass
+    thread.join(timeout=3)
+    if job is not None:
+        job.close()
+
+
 def run_live(
     command: str | list[str],
     cwd: str | Path,
@@ -129,62 +211,17 @@ def run_live(
     chunks: list[str] = []
     lock = threading.Lock()
     last_activity = [time.time()]
-
-    def reader() -> None:
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                with lock:
-                    chunks.append(line)
-                last_activity[0] = time.time()
-                if on_line is not None:
-                    try:
-                        on_line(line)
-                    except Exception:  # noqa: BLE001 - a listener must never kill the run
-                        pass
-        except (ValueError, OSError):
-            return
-
-    thread = threading.Thread(target=reader, daemon=True)
-    thread.start()
-
-    baseline = repo_activity(cwd) if freeze_after > 0 else None
-    last_probe = 0.0
-    frozen = False
-    timed_out = False
-
-    try:
-        while proc.poll() is None:
-            now = time.time()
-            if timeout and now - started >= timeout:
-                timed_out = True
-                break
-            if (
-                freeze_after > 0
-                and now - last_activity[0] >= freeze_after
-                and now - last_probe >= probe_interval
-            ):
-                current = repo_activity(cwd)
-                last_probe = now
-                if current == baseline:
-                    frozen = True
-                    break
-                baseline = current
-            time.sleep(0.1)
-    finally:
-        if (timed_out or frozen) and proc.poll() is None:
-            kill_tree(proc.pid, job)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc.pid, job)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:  # pragma: no cover - stubborn child
-                pass
-        thread.join(timeout=3)
-        if job is not None:
-            job.close()
+    thread = _start_reader(proc, chunks, lock, last_activity, on_line)
+    timed_out, frozen = _wait_for_exit(
+        proc,
+        started,
+        timeout,
+        freeze_after,
+        probe_interval,
+        cwd,
+        last_activity,
+    )
+    _cleanup_process(proc, thread, job, timed_out, frozen)
 
     with lock:
         output = "".join(chunks)

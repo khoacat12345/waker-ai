@@ -108,8 +108,20 @@ waker start --detach --repo . --tasks .waker/tasks.yaml \
   --adapter opencode --model <provider/model> [--max-kicks 5] [--max-cost 1.0]
 ```
 
-7. Answer immediately: "Running in the background. You can ask me for progress
-   in chat, or run `waker watch --repo .` for the live view."
+7. Answer immediately: "Running in the background." Then include the exact
+   live-view command for this run:
+   ```powershell
+   waker watch --repo . --run <run_id>
+   ```
+   On Windows GUI, also offer:
+   ```powershell
+   waker watch --repo . --run <run_id> --window
+   ```
+   For SSH/chatbox/non-TTY, use:
+   ```powershell
+   waker watch --repo . --run <run_id> --mini
+   ```
+   Do not silently omit the live-view command.
 
 ## Chatbox phase review
 
@@ -138,22 +150,35 @@ This section applies when running inside a chatbox, not a raw terminal.
 - Non-TTY/chatbox mode must never wait for a keypress; it may print the plan
   and exit with instructions instead.
 
-## Cyber-Deck (`/waker`)
+## Live UI
 
-When a run is active and the user asks for progress, a visual view, or uses
-`/waker`:
+When a run is active, give the user a way to watch it live. Use the concrete
+run id from `waker status`; never say only "running in background".
 
 ```powershell
-# Windows: open a separate terminal window, once per run
+# Direct terminal view (static final frame for a finished run)
+waker watch --repo . --run <run_id>
+
+# Windows: separate terminal window; waits for Enter before closing
 waker watch --repo . --run <run_id> --window
 
 # SSH / no GUI / chatbox fallback
 waker watch --repo . --run <run_id> --mini
 ```
 
+`--hold` is only relevant to the separate `--window` process; do not use raw
+key reads in a chatbox. For non-Windows or unavailable GUI, `--window` falls
+back to the current terminal; otherwise use `--mini`.
+
 The `/waker` command must attach to the **existing** run. Do not start a second
 run and do not spawn more than one window for the same run id. If `--window`
-cannot open (non-Windows, SSH), fall back to `--mini`; never guess progress.
+cannot open, fall back to `--mini`; never guess progress.
+
+## Cyber-Deck (`/waker`)
+
+When a run is active and the user asks for progress, a visual view, or uses
+`/waker`, use the commands in **Live UI** above. The Cyber-Deck is read-only:
+it must not start or mutate a run.
 
 ## Stop
 

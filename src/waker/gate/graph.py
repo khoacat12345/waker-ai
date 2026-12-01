@@ -91,76 +91,129 @@ def _is_type_checking(test: ast.AST) -> bool:
     return False
 
 
+def _record_import(
+    graph: ModuleGraph,
+    node: ast.Import,
+    source: str,
+    path: str,
+    type_only: bool,
+) -> None:
+    for alias in node.names:
+        target = alias.name
+        candidates = [target, target.split(".")[0]]
+        for candidate in candidates:
+            if candidate in graph.modules:
+                graph.edges.append(
+                    ImportEdge(
+                        source,
+                        candidate,
+                        path,
+                        node.lineno,
+                        node.col_offset + 1,
+                        type_only,
+                    )
+                )
+                break
+
+
+def _record_import_from(
+    graph: ModuleGraph,
+    node: ast.ImportFrom,
+    source: str,
+    path: str,
+    type_only: bool,
+    is_package: bool,
+) -> None:
+    base = _resolve_relative(
+        source, node.module, node.level, is_package=is_package
+    )
+    if base is None:
+        return
+    for alias in node.names:
+        candidates = _target_candidates(base, alias.name, graph.modules)
+        target = candidates[0] if candidates else base
+        if target in graph.modules:
+            graph.edges.append(
+                ImportEdge(
+                    source,
+                    target,
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    type_only,
+                )
+            )
+
+
+def _record_dynamic(
+    graph: ModuleGraph,
+    node: ast.Call,
+    source: str,
+    path: str,
+    type_only: bool,
+) -> None:
+    target = node.func
+    fname = (
+        target.id
+        if isinstance(target, ast.Name)
+        else target.attr
+        if isinstance(target, ast.Attribute)
+        else ""
+    )
+    if fname not in {"__import__", "import_module"} or not node.args:
+        return
+    arg = node.args[0]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        if arg.value in graph.modules:
+            graph.edges.append(
+                ImportEdge(
+                    source,
+                    arg.value,
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    type_only,
+                    dynamic=True,
+                )
+            )
+        return
+    graph.dynamic_warnings.append(
+        (path, node.lineno, node.col_offset + 1, ast.unparse(arg)[:80])
+    )
+
+
+def _visit_graph(
+    graph: ModuleGraph,
+    node: ast.AST,
+    source: str,
+    path: str,
+    type_only: bool = False,
+    is_package: bool = False,
+) -> None:
+    if isinstance(node, ast.If) and _is_type_checking(node.test):
+        for child in [*node.body, *node.orelse]:
+            _visit_graph(graph, child, source, path, True, is_package)
+        return
+    if isinstance(node, ast.Import):
+        _record_import(graph, node, source, path, type_only)
+        return
+    if isinstance(node, ast.ImportFrom):
+        _record_import_from(
+            graph, node, source, path, type_only, is_package
+        )
+        return
+    if isinstance(node, ast.Call):
+        _record_dynamic(graph, node, source, path, type_only)
+    for child in ast.iter_child_nodes(node):
+        _visit_graph(graph, child, source, path, type_only, is_package)
+
+
 def build_graph(repo: str | Path, files: list[Path], config: AntiSlopConfig) -> ModuleGraph:
     root = Path(repo).resolve()
     graph = ModuleGraph()
     for path in files:
         relative = globs.normalize(str(path.resolve().relative_to(root)))
         graph.modules[module_name(relative)] = relative
-
-    def visit(
-        node: ast.AST,
-        source: str,
-        path: str,
-        type_only: bool = False,
-        is_package: bool = False,
-    ) -> None:
-        if isinstance(node, ast.If) and _is_type_checking(node.test):
-            for child in node.body:
-                visit(child, source, path, True, is_package)
-            for child in node.orelse:
-                visit(child, source, path, True, is_package)
-            return
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                target = alias.name
-                if target in graph.modules:
-                    graph.edges.append(
-                        ImportEdge(source, target, path, node.lineno, node.col_offset + 1, type_only)
-                    )
-                else:
-                    top = target.split(".")[0]
-                    if top in graph.modules:
-                        graph.edges.append(
-                            ImportEdge(source, top, path, node.lineno, node.col_offset + 1, type_only)
-                        )
-            return
-        if isinstance(node, ast.ImportFrom):
-            base = _resolve_relative(
-                source, node.module, node.level, is_package=is_package
-            )
-            if base is not None:
-                for alias in node.names:
-                    candidates = _target_candidates(base, alias.name, graph.modules)
-                    target = candidates[0] if candidates else base
-                    if target in graph.modules:
-                        graph.edges.append(
-                            ImportEdge(source, target, path, node.lineno, node.col_offset + 1, type_only)
-                        )
-            return
-        if isinstance(node, ast.Call):
-            target = node.func
-            fname = target.id if isinstance(target, ast.Name) else (
-                target.attr if isinstance(target, ast.Attribute) else ""
-            )
-            if fname in {"__import__", "import_module"} and node.args:
-                arg = node.args[0]
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    target_name = arg.value
-                    if target_name in graph.modules:
-                        graph.edges.append(
-                            ImportEdge(
-                                source, target_name, path, node.lineno,
-                                node.col_offset + 1, type_only, dynamic=True,
-                            )
-                        )
-                else:
-                    graph.dynamic_warnings.append(
-                        (path, node.lineno, node.col_offset + 1, ast.unparse(arg)[:80])
-                    )
-        for child in ast.iter_child_nodes(node):
-            visit(child, source, path, type_only, is_package)
-
     for module, relative in graph.modules.items():
         path = root / relative
         try:
@@ -170,7 +223,7 @@ def build_graph(repo: str | Path, files: list[Path], config: AntiSlopConfig) -> 
             continue
         is_package = relative.endswith("/__init__.py")
         for child in tree.body:
-            visit(child, module, relative, False, is_package)
+            _visit_graph(graph, child, module, relative, False, is_package)
     return graph
 
 
@@ -218,79 +271,88 @@ def _layer_for(path: str, config: AntiSlopConfig) -> str | None:
     return None
 
 
-def architecture_findings(
+def _layer_findings(
     graph: ModuleGraph,
     config: AntiSlopConfig,
-    only_paths: set[str] | None = None,
+    selected: "Callable[[str], bool]",
 ) -> list[Finding]:
     findings: list[Finding] = []
-
-    def selected(path: str) -> bool:
-        return only_paths is None or path in only_paths
-
-    adjacency: dict[str, list[str]] = {}
+    if not config.layers:
+        return findings
     for edge in graph.local_edges:
-        if edge.type_only and config.type_checking == "ignore":
+        if not selected(edge.path):
             continue
-        adjacency.setdefault(edge.source, []).append(edge.target)
+        source_layer = _layer_for(edge.path, config)
+        target_path = graph.modules.get(edge.target)
+        target_layer = _layer_for(target_path, config) if target_path else None
+        if not source_layer or not target_layer or source_layer == target_layer:
+            continue
+        if target_layer in set(config.allow_imports.get(source_layer, ())):
+            continue
+        finding = make_finding(
+            "ARCH001",
+            config,
+            edge.path,
+            edge.line,
+            edge.col,
+            f"Layer inversion: `{source_layer}` imports `{target_layer}` "
+            f"via `{edge.target}`.",
+            f"Move the dependency behind a {source_layer} interface or "
+            "route it through an allowed layer.",
+        )
+        if finding:
+            findings.append(finding)
+    return findings
 
-    if config.layers:
-        for edge in graph.local_edges:
-            if not selected(edge.path):
-                continue
-            source_layer = _layer_for(edge.path, config)
-            target_path = graph.modules.get(edge.target)
-            target_layer = _layer_for(target_path, config) if target_path else None
-            if not source_layer or not target_layer or source_layer == target_layer:
-                continue
-            allowed = set(config.allow_imports.get(source_layer, ()))
-            if target_layer not in allowed:
-                finding = make_finding(
-                    "ARCH001",
-                    config,
-                    edge.path,
-                    edge.line,
-                    edge.col,
-                    f"Layer inversion: `{source_layer}` imports `{target_layer}` "
-                    f"via `{edge.target}`.",
-                    f"Move the dependency behind a {source_layer} interface or "
-                    "route it through an allowed layer.",
-                )
-                if finding:
-                    findings.append(finding)
 
-    if config.detect_cycles and adjacency:
-        components = tarjan_scc(sorted(adjacency), adjacency)
-        edge_by_pair = {(edge.source, edge.target): edge for edge in graph.local_edges}
-        for component in components:
-            members = set(component)
-            if len(component) < 2 and not any(
-                edge.source == edge.target for edge in graph.local_edges if edge.source in members
-            ):
-                continue
-            cycle_edges = [
-                edge
-                for edge in graph.local_edges
-                if edge.source in members and edge.target in members
-            ]
-            if not any(selected(edge.path) for edge in cycle_edges):
-                continue
-            first = cycle_edges[0]
-            cycle = " -> ".join([*component, component[0]])
-            finding = make_finding(
-                "ARCH002",
-                config,
-                first.path,
-                first.line,
-                first.col,
-                f"Import cycle: {cycle}.",
-                "Break the cycle with a protocol, an event, or a lower-level module.",
-            )
-            if finding:
-                findings.append(finding)
+def _cycle_findings(
+    graph: ModuleGraph,
+    config: AntiSlopConfig,
+    adjacency: dict[str, list[str]],
+    selected: "Callable[[str], bool]",
+) -> list[Finding]:
+    findings: list[Finding] = []
+    if not config.detect_cycles or not adjacency:
+        return findings
+    for component in tarjan_scc(sorted(adjacency), adjacency):
+        members = set(component)
+        self_loop = any(
+            edge.source == edge.target
+            for edge in graph.local_edges
+            if edge.source in members
+        )
+        if len(component) < 2 and not self_loop:
+            continue
+        cycle_edges = [
+            edge
+            for edge in graph.local_edges
+            if edge.source in members and edge.target in members
+        ]
+        if not any(selected(edge.path) for edge in cycle_edges):
+            continue
+        first = cycle_edges[0]
+        cycle = " -> ".join([*component, component[0]])
+        finding = make_finding(
+            "ARCH002",
+            config,
+            first.path,
+            first.line,
+            first.col,
+            f"Import cycle: {cycle}.",
+            "Break the cycle with a protocol, an event, or a lower-level module.",
+        )
+        if finding:
+            findings.append(finding)
+    return findings
 
-    by_source = graph.edges_by_source()
-    for source, edges in by_source.items():
+
+def _fanout_findings(
+    graph: ModuleGraph,
+    config: AntiSlopConfig,
+    selected: "Callable[[str], bool]",
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for _source, edges in graph.edges_by_source().items():
         targets = {edge.target for edge in edges}
         if len(targets) <= config.max_fan_out:
             continue
@@ -310,7 +372,15 @@ def architecture_findings(
         )
         if finding:
             findings.append(finding)
+    return findings
 
+
+def _dynamic_findings(
+    graph: ModuleGraph,
+    config: AntiSlopConfig,
+    selected: "Callable[[str], bool]",
+) -> list[Finding]:
+    findings: list[Finding] = []
     for path, line, col, expression in graph.dynamic_warnings:
         if not selected(path):
             continue
@@ -326,4 +396,24 @@ def architecture_findings(
         )
         if finding:
             findings.append(finding)
+    return findings
+
+
+def architecture_findings(
+    graph: ModuleGraph,
+    config: AntiSlopConfig,
+    only_paths: set[str] | None = None,
+) -> list[Finding]:
+    def selected(path: str) -> bool:
+        return only_paths is None or path in only_paths
+
+    adjacency: dict[str, list[str]] = {}
+    for edge in graph.local_edges:
+        if edge.type_only and config.type_checking == "ignore":
+            continue
+        adjacency.setdefault(edge.source, []).append(edge.target)
+    findings = _layer_findings(graph, config, selected)
+    findings.extend(_cycle_findings(graph, config, adjacency, selected))
+    findings.extend(_fanout_findings(graph, config, selected))
+    findings.extend(_dynamic_findings(graph, config, selected))
     return findings

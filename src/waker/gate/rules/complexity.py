@@ -94,101 +94,131 @@ def _parameter_count(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     return count
 
 
+def _complexity_finding(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    path: str,
+    config: AntiSlopConfig,
+) -> Finding | None:
+    complexity = _complexity(node)
+    if complexity <= config.max_cyclomatic_complexity:
+        return None
+    return make_finding(
+        "SLOP003",
+        config,
+        path,
+        node.lineno,
+        node.col_offset + 1,
+        f"Function `{node.name}` has cyclomatic complexity {complexity} "
+        f"(limit {config.max_cyclomatic_complexity}).",
+        "Split branches into named helpers or use a data-driven mapping.",
+        end_line=getattr(node, "end_lineno", None),
+        symbol=node.name,
+    )
+
+
+def _length_finding(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    lines: set[int],
+    path: str,
+    config: AntiSlopConfig,
+) -> Finding | None:
+    if not node.body:
+        return None
+    start = node.body[0].lineno
+    end = getattr(node, "end_lineno", start) or start
+    length = _count_lines(lines, start, end)
+    if length <= config.max_function_lines:
+        return None
+    return make_finding(
+        "SLOP004",
+        config,
+        path,
+        node.lineno,
+        node.col_offset + 1,
+        f"Function `{node.name}` is {length} logical lines "
+        f"(limit {config.max_function_lines}).",
+        "Extract cohesive steps into named helpers.",
+        end_line=end,
+        symbol=node.name,
+    )
+
+
+def _shape_finding(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    path: str,
+    config: AntiSlopConfig,
+) -> Finding | None:
+    depth = _nesting(node)
+    if depth > config.max_nesting_depth:
+        return make_finding(
+            "SLOP008",
+            config,
+            path,
+            node.lineno,
+            node.col_offset + 1,
+            f"Function `{node.name}` nests {depth} levels "
+            f"(limit {config.max_nesting_depth}).",
+            "Use early returns/guard clauses and extract nested blocks.",
+            end_line=getattr(node, "end_lineno", None),
+            confidence="likely",
+            symbol=node.name,
+        )
+    params = _parameter_count(node)
+    if params > config.max_parameters:
+        return make_finding(
+            "SLOP008",
+            config,
+            path,
+            node.lineno,
+            node.col_offset + 1,
+            f"Function `{node.name}` has {params} parameters "
+            f"(limit {config.max_parameters}).",
+            "Group related values into a dataclass/typed object.",
+            end_line=getattr(node, "end_lineno", None),
+            confidence="likely",
+            symbol=node.name,
+        )
+    return None
+
+
+def _module_finding(
+    path: str,
+    source: str,
+    lines: set[int],
+    config: AntiSlopConfig,
+) -> Finding | None:
+    module_lines = len(lines)
+    if module_lines <= config.max_module_lines:
+        return None
+    return make_finding(
+        "SLOP005",
+        config,
+        path,
+        1,
+        1,
+        f"Module has {module_lines} logical lines "
+        f"(limit {config.max_module_lines}).",
+        "Split the module by responsibility.",
+        end_line=len(source.splitlines()) or 1,
+    )
+
+
 def complexity_findings(
     tree: ast.Module, path: str, source: str, config: AntiSlopConfig
 ) -> list[Finding]:
     lines = _code_lines(source)
     findings: list[Finding] = []
-
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        name = node.name
-        complexity = _complexity(node)
-        if complexity > config.max_cyclomatic_complexity:
-            finding = make_finding(
-                "SLOP003",
-                config,
-                path,
-                node.lineno,
-                node.col_offset + 1,
-                f"Function `{name}` has cyclomatic complexity {complexity} "
-                f"(limit {config.max_cyclomatic_complexity}).",
-                "Split branches into named helpers or use a data-driven mapping.",
-                end_line=getattr(node, "end_lineno", None),
-                symbol=name,
-            )
+        for finding in (
+            _complexity_finding(node, path, config),
+            _length_finding(node, lines, path, config),
+            _shape_finding(node, path, config),
+        ):
             if finding:
                 findings.append(finding)
-
-        if node.body:
-            start = node.body[0].lineno
-            end = getattr(node, "end_lineno", start) or start
-            length = _count_lines(lines, start, end)
-            if length > config.max_function_lines:
-                finding = make_finding(
-                    "SLOP004",
-                    config,
-                    path,
-                    node.lineno,
-                    node.col_offset + 1,
-                    f"Function `{name}` is {length} logical lines "
-                    f"(limit {config.max_function_lines}).",
-                    "Extract cohesive steps into named helpers.",
-                    end_line=end,
-                    symbol=name,
-                )
-                if finding:
-                    findings.append(finding)
-
-        depth = _nesting(node)
-        params = _parameter_count(node)
-        if depth > config.max_nesting_depth:
-            finding = make_finding(
-                "SLOP008",
-                config,
-                path,
-                node.lineno,
-                node.col_offset + 1,
-                f"Function `{name}` nests {depth} levels "
-                f"(limit {config.max_nesting_depth}).",
-                "Use early returns/guard clauses and extract nested blocks.",
-                end_line=getattr(node, "end_lineno", None),
-                confidence="likely",
-                symbol=name,
-            )
-            if finding:
-                findings.append(finding)
-        if params > config.max_parameters:
-            finding = make_finding(
-                "SLOP008",
-                config,
-                path,
-                node.lineno,
-                node.col_offset + 1,
-                f"Function `{name}` has {params} parameters "
-                f"(limit {config.max_parameters}).",
-                "Group related values into a dataclass/typed object.",
-                end_line=getattr(node, "end_lineno", None),
-                confidence="likely",
-                symbol=name,
-            )
-            if finding:
-                findings.append(finding)
-
-    module_lines = len(lines)
-    if module_lines > config.max_module_lines:
-        finding = make_finding(
-            "SLOP005",
-            config,
-            path,
-            1,
-            1,
-            f"Module has {module_lines} logical lines "
-            f"(limit {config.max_module_lines}).",
-            "Split the module by responsibility.",
-            end_line=len(source.splitlines()) or 1,
-        )
-        if finding:
-            findings.append(finding)
+    module_finding = _module_finding(path, source, lines, config)
+    if module_finding:
+        findings.append(module_finding)
     return findings
