@@ -286,6 +286,48 @@ def run_once(width: int | None) -> None:
     console.print(render(phase, FINAL_SECONDS, FINAL_COST, "✓", compact=console.width < 100, frame_idx=0))
 
 
+def _live_frame(started: float, speed: float, infinite: bool):
+    now = (time.monotonic() - started) * speed
+    if infinite:
+        elapsed = (time.monotonic() - started) * speed
+        cost = min(FINAL_COST, 0.001 + (elapsed / 30.0) * 0.005)
+        return PHASES[1], elapsed, cost
+    if now >= 12.5:
+        return None
+    elapsed = min(FINAL_SECONDS, now / 12.5 * FINAL_SECONDS)
+    progress = min(1.0, now / 12.5)
+    return phase_at(now), elapsed, min(FINAL_COST, FINAL_COST * progress)
+
+
+def _stream_live(
+    live,
+    compact: bool,
+    started: float,
+    speed: float,
+    infinite: bool,
+    frame_idx: int,
+) -> int:
+    while True:
+        frame_data = _live_frame(started, speed, infinite)
+        if frame_data is None:
+            return frame_idx
+        phase, elapsed, cost = frame_data
+        frame = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
+        frame_idx += 1
+        live.update(
+            render(
+                phase,
+                elapsed,
+                cost,
+                frame,
+                compact=compact,
+                frame_idx=frame_idx,
+            ),
+            refresh=True,
+        )
+        time.sleep(0.08)
+
+
 def run_live(
     speed: float,
     width: int | None,
@@ -306,31 +348,18 @@ def run_live(
                 screen=True,
                 vertical_overflow="ellipsis",
             ) as live:
-                while True:
-                    now = (time.monotonic() - started) * speed
-                    if infinite:
-                        phase = PHASES[1]
-                        elapsed = (time.monotonic() - started) * speed
-                        cost = min(FINAL_COST, 0.001 + (elapsed / 30.0) * 0.005)
-                    else:
-                        phase = phase_at(now)
-                        if now >= 12.5:
-                            break
-                        elapsed = min(FINAL_SECONDS, now / 12.5 * FINAL_SECONDS)
-                        progress = min(1.0, now / 12.5)
-                        cost = min(FINAL_COST, FINAL_COST * progress)
-
-                    frame = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
-                    frame_idx += 1
-                    live.update(
-                        render(phase, elapsed, cost, frame, compact=compact, frame_idx=frame_idx),
-                        refresh=True,
-                    )
-                    time.sleep(0.08)
-
-                # Show DONE state
+                frame_idx = _stream_live(
+                    live, compact, started, speed, infinite, frame_idx
+                )
                 live.update(
-                    render(PHASES[-1], FINAL_SECONDS, FINAL_COST, "✓", compact=compact, frame_idx=frame_idx),
+                    render(
+                        PHASES[-1],
+                        FINAL_SECONDS,
+                        FINAL_COST,
+                        "✓",
+                        compact=compact,
+                        frame_idx=frame_idx,
+                    ),
                     refresh=True,
                 )
                 time.sleep(2.5)

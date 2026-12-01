@@ -57,6 +57,14 @@ from .engine_support import (
     build_adapter_from_state,
 )
 
+@dataclass(frozen=True)
+class PhaseSeed:
+    initial_phase: str | None
+    now: float | None
+    statuses: dict[str, str]
+    started_at: dict[str, float]
+
+
 class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
     def __init__(self, config: EngineConfig, adapter: Adapter | None = None) -> None:
         self.config = config
@@ -129,10 +137,7 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
         baseline_commit: str,
         baseline_hash: str,
         contract_hash: str,
-        initial_phase: str | None,
-        phase_now: float | None,
-        phase_statuses: dict[str, str],
-        phase_started_at: dict[str, float],
+        seed: PhaseSeed,
     ) -> RunState:
         return RunState(
             run_id=run_id,
@@ -148,11 +153,11 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             session_id=f"ses_waker_{run_id}",
             constraints=[t.to_dict() for t in cfg.constraints],
             phases=[phase.to_dict() for phase in cfg.phases],
-            phase_id=initial_phase,
-            phase_started_ts=phase_now,
-            phase_status="running" if initial_phase else None,
-            phase_statuses=phase_statuses,
-            phase_started_at=phase_started_at,
+            phase_id=seed.initial_phase,
+            phase_started_ts=seed.now,
+            phase_status="running" if seed.initial_phase else None,
+            phase_statuses=seed.statuses,
+            phase_started_at=seed.started_at,
             phase_completed_at={},
             phase_timeout_reason=None,
             adapter=cfg.adapter_name,
@@ -271,10 +276,12 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             baseline_commit,
             baseline_hash,
             contract_hash,
-            initial_phase,
-            phase_now,
-            phase_statuses,
-            phase_started_at,
+            PhaseSeed(
+                initial_phase,
+                phase_now,
+                phase_statuses,
+                phase_started_at,
+            ),
         )
         state.save(paths.state)
         self._load_verify_cache(paths)

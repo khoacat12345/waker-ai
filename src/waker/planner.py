@@ -361,19 +361,22 @@ def _apply_plan_meta(current: dict[str, Any], stripped: str) -> None:
     value = value.strip()
     if key == "scope":
         current["scope"] = _parse_scope(value)
-    elif key in ("verify", "test"):
+        return
+    if key in ("verify", "test"):
         current["verify"] = value
-    elif key == "check":
-        current["check"] = value
-    elif key == "phase":
-        current["phase"] = value
-    elif key == "type":
+        return
+    if key in {"check", "phase"}:
+        current[key] = value
+        return
+    if key == "type":
         current["kind"] = (
             "constraint" if value.lower() == "constraint" else "work"
         )
-    elif key == "test_writer":
+        return
+    if key == "test_writer":
         current["test_writer"] = value.lower() in ("1", "true", "yes")
-    elif key == "depends_on":
+        return
+    if key == "depends_on":
         current["depends_on"] = [
             part.strip() for part in value.split(",") if part.strip()
         ]

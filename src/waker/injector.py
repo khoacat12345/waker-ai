@@ -196,11 +196,13 @@ def _wake_phase_lines(
     phase_elapsed: float | None,
     phase_remaining: float | None,
     phase_statuses: dict[str, str] | None,
-    current: PhaseSpec | None,
-    missing: list[Task],
 ) -> list[str]:
+    current = _phase_by_id(phases, phase_id)
     if current is None or phase_id is None:
         return []
+    done = set(done_ids(ledger))
+    scoped = _phase_tasks(tasks, phase_id)
+    missing = [task for task in scoped if task.id not in done]
     statuses = _resolved_phase_statuses(
         phases,
         tasks,
@@ -341,8 +343,6 @@ def build_wake_prompt(
             phase_elapsed,
             phase_remaining,
             phase_statuses,
-            current,
-            missing,
         )
     )
     lines.append(f"DONE: {', '.join(sorted(done)) or 'none yet'}")

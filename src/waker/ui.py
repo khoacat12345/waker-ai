@@ -735,9 +735,9 @@ def _phase_entry(
     stored_statuses: dict[str, str],
     current_id: str,
     state: RunState,
-    state_phase_id: str | None,
-    state_phase_status: str,
 ) -> dict[str, Any]:
+    state_phase_id = getattr(state, "phase_id", None)
+    state_phase_status = str(getattr(state, "phase_status", "") or "")
     phase_tasks = [task for task in tasks if task.phase == spec.id]
     passed = [
         task.id
@@ -813,8 +813,6 @@ def phase_snapshot(state: RunState, ledger: dict[str, Any]) -> dict[str, Any] | 
             stored_statuses,
             current_id,
             state,
-            state_phase_id,
-            state_phase_status,
         )
         for index, spec in enumerate(specs, start=1)
     ]

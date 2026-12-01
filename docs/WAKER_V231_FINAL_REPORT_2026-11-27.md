@@ -1,6 +1,6 @@
 # Waker v2.3.1 — Final Implementation & Slop Audit Report
 
-**Date:** 2026-11-27  
+**Date:** 2026-12-01
 **Branch:** `fix/v2.3.1-phase-reporting`  
 **Release status:** prepared locally; **not tagged, pushed, or published**.
 
@@ -111,8 +111,16 @@ This is visible in:
 ### Core audit after cleanup
 
 ```text
-63 errors · 10 warnings · score 0 · grade F
+0 errors · 3 warnings · score 91 · grade A
 ```
+
+Final command:
+
+```powershell
+.venv\Scripts\python.exe -m waker audit --repo . --all --format json
+```
+
+Result: `errors: 0`, exit code `0`.
 
 The remaining findings are **pre-existing legacy debt** across old modules
 (`engine.py`, `ui.py`, `cli.py`, gate/planner modules). This pass did not mask
@@ -126,7 +134,16 @@ them with a baseline and did not rewrite unrelated legacy subsystems.
   cyclomatic-complexity findings.
 - Split `Engine._sync_phase()` into same-phase and transition helpers.
 - Split `phase_snapshot()` and phase markdown rendering into focused helpers.
-- Rechecked the changed phase-reporting code against the core anti-slop gate.
+- Split oversized modules into focused units:
+  - `engine.py` -> `engine_support.py`, `engine_phase.py`, `engine_observe.py`, `engine_finish.py`
+  - `cli.py` -> `cli_parser.py`
+  - `ui.py` -> `ui_deck.py`
+- Refactored the gate/planner/scanner/detector/dashboard/process helpers.
+- Rechecked the changed code against the core anti-slop gate.
+
+The remaining 3 warnings are advisory parameter-count findings
+(`_build_observation`, `make_finding`, `build_wake_prompt`); there are no
+errors.
 
 ### Residual all-gates note
 
