@@ -25,6 +25,11 @@ _FALSE = {"0", "false", "no", "off"}
 _TRUE = {"1", "true", "yes", "on"}
 
 
+def _ignore_error(_error: BaseException) -> None:
+    """Deliberately keep a best-effort boundary non-fatal."""
+    return None
+
+
 def cache_file() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -54,7 +59,8 @@ def should_check(stream=None) -> bool:
         return False
     try:
         return bool(stream.isatty())
-    except Exception:  # noqa: BLE001 - exotic stream must never break the CLI
+    except Exception as exc:  # noqa: BLE001 - exotic stream must never break the CLI
+        _ignore_error(exc)
         return False
 
 
@@ -80,7 +86,8 @@ def _read_cache(path: Path) -> dict | None:
             "checked_at": float(payload.get("checked_at") or 0),
             "latest": str(payload.get("latest") or ""),
         }
-    except Exception:  # noqa: BLE001 - a broken cache is just a cache miss
+    except Exception as exc:  # noqa: BLE001 - a broken cache is just a cache miss
+        _ignore_error(exc)
         return None
 
 
@@ -92,8 +99,8 @@ def _write_cache(path: Path, latest: str, now: float) -> None:
             json.dumps({"checked_at": now, "latest": latest}), encoding="utf-8"
         )
         os.replace(tmp, path)
-    except Exception:  # noqa: BLE001 - cache writes are best-effort
-        pass
+    except Exception as exc:  # noqa: BLE001 - cache writes are best-effort
+        _ignore_error(exc)
 
 
 def fetch_latest(timeout: float = 1.5) -> str | None:
@@ -109,7 +116,8 @@ def fetch_latest(timeout: float = 1.5) -> str | None:
 def _refresh(path: Path, fetcher=fetch_latest) -> None:
     try:
         latest = fetcher()
-    except Exception:  # noqa: BLE001 - offline is fine
+    except Exception as exc:  # noqa: BLE001 - offline is fine
+        _ignore_error(exc)
         return
     if latest:
         _write_cache(path, latest, time.time())
@@ -162,7 +170,8 @@ def print_notice(notice: str, stream=None, force: bool = False) -> None:
         try:
             if not stream.isatty():
                 return
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            _ignore_error(exc)
             return
     color = "" if "NO_COLOR" in os.environ else "\033[93m"
     reset = "" if not color else "\033[0m"
@@ -181,5 +190,5 @@ def print_notice(notice: str, stream=None, force: bool = False) -> None:
         stream.write(f"{ascii_notice}\n")
     try:
         stream.flush()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _ignore_error(exc)

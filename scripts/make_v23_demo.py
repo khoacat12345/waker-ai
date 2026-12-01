@@ -246,15 +246,7 @@ def terminal_paste_frame() -> Image.Image:
     return image
 
 
-def deck_frame(frame: int, final: bool = False) -> Image.Image:
-    image = Image.new("RGB", (W, H), BG)
-    draw = ImageDraw.Draw(image)
-    window_chrome(draw, "PowerShell  /  waker watch", "waker · Cyber-Deck")
-    deck = (34, 86, W - 34, H - 30)
-    draw_beam(draw, deck, frame, active=not final)
-    draw.rounded_rectangle((48, 100, W - 48, H - 44), radius=8, fill=PANEL, outline=BORDER, width=1)
-
-    # Header and phase row.
+def _deck_header(draw: ImageDraw.ImageDraw, frame: int, final: bool) -> None:
     text(draw, (66, 112), "WAKER CYBER-DECK", CYAN, 17, True)
     text(draw, (265, 114), "v2.3  ·  run 7f3a  ·  02:31", MUTED, 13)
     text(draw, (W - 380, 114), "Agent: OpenCode · deepseek-v4.1-flash", MUTED, 13)
@@ -270,7 +262,8 @@ def deck_frame(frame: int, final: bool = False) -> Image.Image:
     simple_bar(draw, 555, 170, 100, phase_pct, phase_color)
     text(draw, (675, 167), f"{int(phase_pct * 100)}%", phase_color, 13, True)
 
-    # Task panel.
+
+def _deck_tasks(draw: ImageDraw.ImageDraw, final: bool) -> None:
     panel(draw, (62, 200, 748, 362), "PIPELINE TASKS", BORDER, PANEL)
     rows = [
         ("[x]", "T1  Auth & JWT", "100%", "C", "0err · 2warn"),
@@ -285,7 +278,8 @@ def deck_frame(frame: int, final: bool = False) -> Image.Image:
         text(draw, (610, y), pct, GREEN if pct == "100%" else YELLOW, 14, True)
         text(draw, (685, y), grade, MUTED, 13)
 
-    # Telemetry panel.
+
+def _deck_telemetry(draw: ImageDraw.ImageDraw, final: bool) -> None:
     panel(draw, (768, 200, W - 62, 362), "WATCHDOG TELEMETRY", BORDER, PANEL)
     score = 76 if final else 57
     score_color = GREEN if final else RED
@@ -303,7 +297,8 @@ def deck_frame(frame: int, final: bool = False) -> Image.Image:
     text(draw, (786, 353), "ANTI-SLOP", MUTED, 12)
     text(draw, (910, 351), "TYPE006 x7 · TYPE012 x1", YELLOW, 12)
 
-    # Event stream.
+
+def _deck_events(draw: ImageDraw.ImageDraw, final: bool) -> None:
     panel(draw, (62, 380, W - 62, 588), "REALTIME EVENT STREAM", BORDER, PANEL)
     events = (
         [
@@ -327,10 +322,29 @@ def deck_frame(frame: int, final: bool = False) -> Image.Image:
         text(draw, (80, 510), "anti-slop: attempt 2 accepted · Grade C · 76/100", GREEN, 15, True)
     else:
         text(draw, (80, 510), "tests green is necessary, not sufficient", MUTED, 14)
+
+
+def _deck_footer(draw: ImageDraw.ImageDraw) -> None:
     footer = "[q] Quit   [p] Pause   [v] Diff   [l] Full Log"
     text(draw, (80, 548), footer, MUTED, 13)
     text(draw, (W - 200, 548), "waker 2.3.0", DIM, 12)
+
+
+def deck_frame(frame: int, final: bool = False) -> Image.Image:
+    image = Image.new("RGB", (W, H), BG)
+    draw = ImageDraw.Draw(image)
+    window_chrome(draw, "PowerShell  /  waker watch", "waker · Cyber-Deck")
+    deck = (34, 86, W - 34, H - 30)
+    draw_beam(draw, deck, frame, active=not final)
+    draw.rounded_rectangle((48, 100, W - 48, H - 44), radius=8, fill=PANEL, outline=BORDER, width=1)
+    _deck_header(draw, frame, final)
+    _deck_tasks(draw, final)
+    _deck_telemetry(draw, final)
+    _deck_events(draw, final)
+    _deck_footer(draw)
     return image
+
+
 
 
 def cta_frame() -> Image.Image:

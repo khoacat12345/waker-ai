@@ -57,29 +57,41 @@ def _requirements(path: Path, relative: str) -> list[Dependency]:
     return result
 
 
+def _project_entries(project: dict) -> list[tuple[str, int]]:
+    entries: list[tuple[str, int]] = [
+        (str(value), 1) for value in project.get("dependencies") or []
+    ]
+    for group in (project.get("optional-dependencies") or {}).values():
+        entries.extend((str(value), 1) for value in group or [])
+    return entries
+
+
+def _poetry_entry(name: str, value: object) -> tuple[str, int]:
+    if isinstance(value, str):
+        spec = value if value and value[0] in "<>=!~" else f"=={value}"
+        return f"{name}{spec}", 1
+    if isinstance(value, dict) and value.get("version"):
+        return f"{name}=={value['version']}", 1
+    return str(name), 1
+
+
+def _poetry_entries(data: dict) -> list[tuple[str, int]]:
+    poetry = (data.get("tool") or {}).get("poetry") or {}
+    return [
+        _poetry_entry(str(name), value)
+        for name, value in (poetry.get("dependencies") or {}).items()
+        if str(name).lower() != "python"
+    ]
+
+
 def _pyproject(path: Path, relative: str) -> list[Dependency]:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return []
-    result: list[Dependency] = []
     project = data.get("project") or {}
-    entries: list[tuple[str, int]] = []
-    for value in project.get("dependencies") or []:
-        entries.append((str(value), 1))
-    for group in (project.get("optional-dependencies") or {}).values():
-        for value in group or []:
-            entries.append((str(value), 1))
-    poetry = (data.get("tool") or {}).get("poetry") or {}
-    for name, value in (poetry.get("dependencies") or {}).items():
-        if str(name).lower() == "python":
-            continue
-        if isinstance(value, str):
-            entries.append((f"{name}{value}" if value and value[0] in "<>=!~" else f"{name}=={value}", 1))
-        elif isinstance(value, dict) and value.get("version"):
-            entries.append((f"{name}=={value['version']}", 1))
-        else:
-            entries.append((str(name), 1))
+    entries = [*_project_entries(project), *_poetry_entries(data)]
+    result: list[Dependency] = []
     for raw, line in entries:
         parsed = _parse_requirement(raw)
         if parsed:
@@ -138,26 +150,51 @@ def _baseline_dependencies(repo: Path, relative: str, ref: str) -> list[Dependen
     ]
 
 
-def package_findings(
-    repo: str | Path,
+def _import_finding(
+    imported,
+    top: str,
+    distributions: set[str],
+    approved: set[str],
+    allowed: set[str],
+    config: AntiSlopConfig,
+) -> Finding | None:
+    if not distributions:
+        if _norm(top) in approved:
+            return None
+        return make_finding(
+            "PKG004",
+            config,
+            imported.path,
+            imported.line,
+            imported.col,
+            f"Cannot map import `{top}` to an installed distribution.",
+            "Declare the dependency or correct the import name.",
+            confidence="likely",
+        )
+    if distributions & allowed:
+        return None
+    return make_finding(
+        "PKG001",
+        config,
+        imported.path,
+        imported.line,
+        imported.col,
+        f"Import `{top}` ({', '.join(sorted(distributions))}) is outside the allowlist.",
+        "Add the distribution to dependency_allow only after approval.",
+    )
+
+
+def _import_findings(
     modules: dict[str, ModuleSymbols],
     config: AntiSlopConfig,
-    baseline_ref: str = "HEAD",
-    only_paths: set[str] | None = None,
+    only_paths: set[str] | None,
+    approved: set[str],
+    allowed: set[str],
+    stdlib: set[str],
+    first_party: set[str],
+    mapping: dict[str, set[str]],
 ) -> list[Finding]:
-    root = Path(repo).resolve()
     findings: list[Finding] = []
-    current = _dependencies(root, config)
-    declared = {_norm(dep.name) for dep in current}
-    approved = {_norm(item) for item in config.dependency_allow}
-    allowed = approved | declared
-    stdlib = {name.lower() for name in sys.stdlib_module_names}
-    first_party = {module.split(".")[0].lower() for module in modules}
-    mapping = {
-        key.lower(): {_norm(item) for item in values}
-        for key, values in packages_distributions().items()
-    }
-
     for module in modules.values():
         if only_paths is not None and module.path not in only_paths:
             continue
@@ -174,73 +211,108 @@ def package_findings(
             top = imported.full.split(".")[0]
             if top.lower() in stdlib or top.lower() in first_party:
                 continue
-            distributions = mapping.get(top.lower(), set())
-            if not distributions:
-                if _norm(top) in approved:
-                    continue
-                finding = make_finding(
-                    "PKG004",
-                    config,
-                    imported.path,
-                    imported.line,
-                    imported.col,
-                    f"Cannot map import `{top}` to an installed distribution.",
-                    "Declare the dependency or correct the import name.",
-                    confidence="likely",
-                )
-                if finding:
-                    findings.append(finding)
-                continue
-            if not (distributions & allowed):
-                finding = make_finding(
-                    "PKG001",
-                    config,
-                    imported.path,
-                    imported.line,
-                    imported.col,
-                    f"Import `{top}` ({', '.join(sorted(distributions))}) is outside the allowlist.",
-                    "Add the distribution to dependency_allow only after approval.",
-                )
-                if finding:
-                    findings.append(finding)
+            finding = _import_finding(
+                imported,
+                top,
+                mapping.get(top.lower(), set()),
+                approved,
+                allowed,
+                config,
+            )
+            if finding:
+                findings.append(finding)
+    return findings
 
+
+def _baseline_names(
+    root: Path,
+    config: AntiSlopConfig,
+    baseline_ref: str,
+) -> set[str]:
+    names: set[str] = set()
+    for manifest in _manifest_files(root, config):
+        relative = globs.normalize(str(manifest.resolve().relative_to(root)))
+        names.update(
+            _norm(dep.name)
+            for dep in _baseline_dependencies(root, relative, baseline_ref)
+        )
+    return names
+
+
+def _manifest_findings(
+    root: Path,
+    config: AntiSlopConfig,
+    current: list[Dependency],
+    approved: set[str],
+    baseline_ref: str,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    baseline_names = _baseline_names(root, config, baseline_ref)
+    for dep in current:
+        name = _norm(dep.name)
+        if "==" not in dep.spec:
+            finding = make_finding(
+                "PKG003",
+                config,
+                dep.path,
+                dep.line,
+                1,
+                f"Dependency `{dep.name}` is not pinned.",
+                "Pin an exact version (or use a lock file) before shipping.",
+                confidence="likely",
+            )
+            if finding:
+                findings.append(finding)
+        if (
+            baseline_ref
+            and name not in baseline_names
+            and name not in approved
+            and not config.allow_new_dependencies
+        ):
+            finding = make_finding(
+                "PKG002",
+                config,
+                dep.path,
+                dep.line,
+                1,
+                f"New dependency `{dep.name}` is not approved.",
+                "Add it to dependency_allow or revert the manifest change.",
+            )
+            if finding:
+                findings.append(finding)
+    return findings
+
+
+def package_findings(
+    repo: str | Path,
+    modules: dict[str, ModuleSymbols],
+    config: AntiSlopConfig,
+    baseline_ref: str = "HEAD",
+    only_paths: set[str] | None = None,
+) -> list[Finding]:
+    root = Path(repo).resolve()
+    current = _dependencies(root, config)
+    declared = {_norm(dep.name) for dep in current}
+    approved = {_norm(item) for item in config.dependency_allow}
+    allowed = approved | declared
+    stdlib = {name.lower() for name in sys.stdlib_module_names}
+    first_party = {module.split(".")[0].lower() for module in modules}
+    mapping = {
+        key.lower(): {_norm(item) for item in values}
+        for key, values in packages_distributions().items()
+    }
+    findings = _import_findings(
+        modules,
+        config,
+        only_paths,
+        approved,
+        allowed,
+        stdlib,
+        first_party,
+        mapping,
+    )
     if config.check_manifests:
-        baseline_names: set[str] = set()
-        for manifest in _manifest_files(root, config):
-            relative = globs.normalize(str(manifest.resolve().relative_to(root)))
-            for dep in _baseline_dependencies(root, relative, baseline_ref):
-                baseline_names.add(_norm(dep.name))
-        for dep in current:
-            name = _norm(dep.name)
-            pinned = "==" in dep.spec
-            if not pinned:
-                finding = make_finding(
-                    "PKG003",
-                    config,
-                    dep.path,
-                    dep.line,
-                    1,
-                    f"Dependency `{dep.name}` is not pinned.",
-                    "Pin an exact version (or use a lock file) before shipping.",
-                    confidence="likely",
-                )
-                if finding:
-                    findings.append(finding)
-            if (
-                baseline_ref
-                and name not in baseline_names
-                and name not in approved
-                and not config.allow_new_dependencies
-            ):
-                finding = make_finding(
-                    "PKG002",
-                    config,
-                    dep.path,
-                    dep.line,
-                    1,
-                    f"New dependency `{dep.name}` is not approved.",
-                    "Add it to dependency_allow or revert the manifest change.",
-                )
-                if finding:
-                    findings.append(finding)
+        findings.extend(
+            _manifest_findings(root, config, current, approved, baseline_ref)
+        )
     return findings

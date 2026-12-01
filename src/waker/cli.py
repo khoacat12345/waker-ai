@@ -34,6 +34,7 @@ from .state import (
     run_is_active,
     run_lock_pid,
 )
+from .cli_parser import build_parser
 from .ui import load_latest, phase_snapshot, render_markdown, watch as watch_run
 from .vault import Vault
 from .vault_validate import validate_vault
@@ -480,7 +481,25 @@ def _audit_exit(result, strict: bool) -> int:
     return 0
 
 
-def cmd_audit(args) -> int:
+_NUMERIC_OVERRIDES = {
+    "max_function_lines": "max_function_lines",
+    "max_module_lines": "max_module_lines",
+    "max_complexity": "max_cyclomatic_complexity",
+    "max_nesting": "max_nesting_depth",
+    "max_parameters": "max_parameters",
+}
+_GATE_OVERRIDES = {
+    "tests": "enable_tests",
+    "types": "enable_types",
+    "comments": "enable_comments",
+    "arch": "enable_arch",
+    "dead_code": "enable_dead_code",
+    "deps": "enable_deps",
+    "security": "enable_security",
+}
+
+
+def _audit_config(args) -> tuple[AntiSlopConfig, str]:
     base = AntiSlopConfig()
     overrides: dict = {}
     baseline_ref = args.baseline or "HEAD"
@@ -488,16 +507,10 @@ def cmd_audit(args) -> int:
     if baseline_file is None and str(baseline_ref).lower().endswith(".json"):
         baseline_file = baseline_ref
         baseline_ref = "HEAD"
-    if args.max_function_lines is not None:
-        overrides["max_function_lines"] = args.max_function_lines
-    if args.max_module_lines is not None:
-        overrides["max_module_lines"] = args.max_module_lines
-    if args.max_complexity is not None:
-        overrides["max_cyclomatic_complexity"] = args.max_complexity
-    if args.max_nesting is not None:
-        overrides["max_nesting_depth"] = args.max_nesting
-    if args.max_parameters is not None:
-        overrides["max_parameters"] = args.max_parameters
+    for attr, key in _NUMERIC_OVERRIDES.items():
+        value = getattr(args, attr)
+        if value is not None:
+            overrides[key] = value
     if args.paths:
         overrides["paths"] = tuple(args.paths)
     if args.exclude:
@@ -506,101 +519,123 @@ def cmd_audit(args) -> int:
         overrides["baseline"] = baseline_file
     if args.no_baseline:
         overrides["baseline"] = "off"
-    if args.tests:
-        overrides["enable_tests"] = True
-    if args.types:
-        overrides["enable_types"] = True
-    if args.comments:
-        overrides["enable_comments"] = True
-    if args.arch:
-        overrides["enable_arch"] = True
-    if args.dead_code:
-        overrides["enable_dead_code"] = True
-    if args.deps:
-        overrides["enable_deps"] = True
-    if args.security:
-        overrides["enable_security"] = True
+    for attr, key in _GATE_OVERRIDES.items():
+        if getattr(args, attr):
+            overrides[key] = True
     if args.all_gates:
+        overrides.update({key: True for key in _GATE_OVERRIDES.values()})
         overrides["enable_core"] = True
-        overrides["enable_tests"] = True
-        overrides["enable_types"] = True
-        overrides["enable_comments"] = True
-        overrides["enable_arch"] = True
-        overrides["enable_dead_code"] = True
-        overrides["enable_deps"] = True
-        overrides["enable_security"] = True
+    return base.with_overrides(**overrides), baseline_ref
+
+
+def _audit_scan(args, config: AntiSlopConfig, baseline_ref: str):
+    return scan_paths(
+        args.repo,
+        paths=args.paths,
+        config=config,
+        changed_only=not args.all,
+        baseline_ref=baseline_ref,
+        use_baseline=not args.no_baseline,
+    )
+
+
+def _audit_fix(args, result, config, baseline_ref: str):
+    if not args.fix:
+        return result
+    from .gate import fix_paths
+
+    fixes = fix_paths(args.repo, result.findings, dry_run=args.dry_run)
+    changed = [item for item in fixes if item.changed]
+    label = "would fix" if args.dry_run else "fixed"
+    print(f"autofix: {label} {len(changed)} file(s)", file=sys.stderr)
+    if changed and not args.dry_run:
+        return _audit_scan(args, config, baseline_ref)
+    return result
+
+
+def _audit_external_files(args, baseline_ref: str) -> list[str]:
+    from . import evidence as evidence_module
+
+    if args.paths:
+        return list(args.paths)
+    if args.all:
+        return [
+            str(path.relative_to(Path(args.repo).resolve()))
+            for path in Path(args.repo).resolve().rglob("*")
+            if path.is_file()
+        ]
     try:
-        config = base.with_overrides(**overrides)
+        return evidence_module.changed_files(args.repo, baseline_ref)
+    except OSError:
+        return []
 
-        def scan_now():
-            return scan_paths(
-                args.repo,
-                paths=args.paths,
-                config=config,
-                changed_only=not args.all,
-                baseline_ref=baseline_ref,
-                use_baseline=not args.no_baseline,
-            )
 
-        result = scan_now()
-    except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+def _audit_external(args, result, baseline_ref: str):
+    if not args.external:
+        return result
+    from .gate import badge_markdown, grade_for, score_findings
+    from .gate.external import run_external_linters
+
+    external = run_external_linters(
+        args.repo, _audit_external_files(args, baseline_ref)
+    )
+    result.findings.extend(external.findings)
+    for message in external.errors:
+        print(f"external: {message}", file=sys.stderr)
+    result.score = score_findings(result.actionable)
+    result.grade = grade_for(result.score)
+    result.badge = badge_markdown(result.score)
+    return result
+
+
+def _audit_write_baseline(args, result, config) -> int | None:
+    if not args.write_baseline:
+        return None
+    target = baseline_path(args.repo, config)
+    if target is None:
+        print("error: baseline is disabled (--no-baseline)", file=sys.stderr)
         return 3
+    write_baseline(target, result.findings)
+    print(f"baseline: {target}")
+    print(f"wrote {len(result.findings)} finding(s)")
+    return 0
 
-    if args.fix:
-        from .gate import fix_paths
 
-        fixes = fix_paths(args.repo, result.findings, dry_run=args.dry_run)
-        changed = [item for item in fixes if item.changed]
-        label = "would fix" if args.dry_run else "fixed"
-        print(f"autofix: {label} {len(changed)} file(s)", file=sys.stderr)
-        if changed and not args.dry_run:
-            result = scan_now()
+def _audit_markdown(result) -> None:
+    actionable = [finding for finding in result.findings if not finding.baseline]
+    print(
+        f"Anti-Slop Audit \u2014 {len(actionable)} finding(s) "
+        f"({result.errors_count} blocking, {result.warnings_count} warning)"
+    )
+    print(f"Cleanliness: {result.score}/100 ({result.grade})")
+    if result.files_scanned or result.files_skipped:
+        print(
+            f"Files: {result.files_scanned} scanned, "
+            f"{result.files_skipped} skipped \u00b7 {result.duration_ms} ms"
+        )
+    if result.baseline_suppressed:
+        print(f"Baseline: {result.baseline_suppressed} legacy finding(s) suppressed")
+    order = {"error": 0, "warning": 1, "info": 2}
+    actionable.sort(
+        key=lambda finding: (
+            order.get(finding.severity, 3),
+            finding.path,
+            finding.line,
+            finding.rule,
+        )
+    )
+    for finding in actionable:
+        print(
+            f"{finding.path}:{finding.line}:{finding.col}  "
+            f"{finding.rule}  {finding.severity}  {finding.message}"
+        )
+        if finding.suggestion:
+            print(f"  Fix: {finding.suggestion}")
+    print(result.badge)
 
-    if args.external:
-        from . import evidence as evidence_module
-        from .gate import badge_markdown, grade_for, score_findings
-        from .gate.external import run_external_linters
 
-        if args.paths:
-            external_files = list(args.paths)
-        elif args.all:
-            external_files = [
-                str(path.relative_to(Path(args.repo).resolve()))
-                for path in Path(args.repo).resolve().rglob("*")
-                if path.is_file()
-            ]
-        else:
-            try:
-                external_files = evidence_module.changed_files(args.repo, baseline_ref)
-            except OSError:
-                external_files = []
-        external = run_external_linters(args.repo, external_files)
-        result.findings.extend(external.findings)
-        for message in external.errors:
-            print(f"external: {message}", file=sys.stderr)
-        result.score = score_findings(result.actionable)
-        result.grade = grade_for(result.score)
-        result.badge = badge_markdown(result.score)
-
-    if result.errors:
-        for message in result.errors:
-            print(f"scan error: {message}", file=sys.stderr)
-
-    if args.write_baseline:
-        target = baseline_path(args.repo, config)
-        if target is None:
-            print("error: baseline is disabled (--no-baseline)", file=sys.stderr)
-            return 3
-        write_baseline(target, result.findings)
-        print(f"baseline: {target}")
-        print(f"wrote {len(result.findings)} finding(s)")
-        return 0
-
-    if args.format == "badge":
-        print(result.badge)
-        return _audit_exit(result, args.strict)
-    if args.badge:
+def _audit_output(args, result) -> int:
+    if args.format in {"badge"} or args.badge:
         print(result.badge)
         return _audit_exit(result, args.strict)
     if args.format == "json":
@@ -608,37 +643,25 @@ def cmd_audit(args) -> int:
     elif args.format == "sarif":
         print(json.dumps(to_sarif(result), ensure_ascii=False, indent=2))
     else:
-        actionable = [finding for finding in result.findings if not finding.baseline]
-        print(
-            f"Anti-Slop Audit — {len(actionable)} finding(s) "
-            f"({result.errors_count} blocking, {result.warnings_count} warning)"
-        )
-        print(f"Cleanliness: {result.score}/100 ({result.grade})")
-        if result.files_scanned or result.files_skipped:
-            print(
-                f"Files: {result.files_scanned} scanned, "
-                f"{result.files_skipped} skipped · {result.duration_ms} ms"
-            )
-        if result.baseline_suppressed:
-            print(f"Baseline: {result.baseline_suppressed} legacy finding(s) suppressed")
-        order = {"error": 0, "warning": 1, "info": 2}
-        actionable.sort(
-            key=lambda finding: (
-                order.get(finding.severity, 3),
-                finding.path,
-                finding.line,
-                finding.rule,
-            )
-        )
-        for finding in actionable:
-            print(
-                f"{finding.path}:{finding.line}:{finding.col}  "
-                f"{finding.rule}  {finding.severity}  {finding.message}"
-            )
-            if finding.suggestion:
-                print(f"  Fix: {finding.suggestion}")
-        print(result.badge)
+        _audit_markdown(result)
     return _audit_exit(result, args.strict)
+
+
+def cmd_audit(args) -> int:
+    try:
+        config, baseline_ref = _audit_config(args)
+        result = _audit_scan(args, config, baseline_ref)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+    result = _audit_fix(args, result, config, baseline_ref)
+    result = _audit_external(args, result, baseline_ref)
+    for message in result.errors:
+        print(f"scan error: {message}", file=sys.stderr)
+    code = _audit_write_baseline(args, result, config)
+    if code is not None:
+        return code
+    return _audit_output(args, result)
 
 
 def cmd_vault_init(args) -> int:
@@ -803,288 +826,6 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-job", action="store_true")
     parser.add_argument("--run-id")
     parser.add_argument("--no-lint", action="store_true")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="waker",
-        description="Watchdog & supervisor for AI coding agents.",
-    )
-    parser.add_argument("--version", action="version", version=f"waker {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    plan = sub.add_parser("plan", help="turn a prompt into a contract (0 tokens)")
-    plan.add_argument("--prompt")
-    plan.add_argument("--file")
-    plan.add_argument("--out", default=".waker/tasks.yaml")
-    plan.add_argument("--repo", default=".")
-    plan.add_argument("--via", "--planner", dest="via", choices=["rules", "opencode"], default="rules")
-    plan.add_argument("--model", default=None)
-    plan.add_argument("--binary", default=None)
-    plan.add_argument(
-        "--phases",
-        choices=["none", "manual", "auto"],
-        default="none",
-        help="phase selection: none (one implicit P1), manual, or rule-based auto",
-    )
-    plan.add_argument(
-        "--profile",
-        choices=PROFILE_NAMES,
-        default=None,
-        help="timeout profile used for auto phase budgets",
-    )
-    plan.add_argument("--json", action="store_true", help="emit machine-readable plan JSON")
-    plan.set_defaults(func=cmd_plan)
-
-    lint = sub.add_parser("lint", help="validate the contract (0 tokens)")
-    lint.add_argument("--tasks", required=True)
-    lint.add_argument("--repo", default=".")
-    lint.set_defaults(func=cmd_lint)
-
-    run = sub.add_parser("run", help="run the supervisor in the foreground")
-    _add_run_arguments(run)
-    run.set_defaults(func=cmd_run)
-
-    start = sub.add_parser("start", help="run the supervisor in the background (detached)")
-    _add_run_arguments(start)
-    start.add_argument("--detach", action="store_true", help="run detached (default)")
-    start.set_defaults(func=cmd_start, detach=True)
-
-    resume = sub.add_parser("resume", help="resume a timed-out run")
-    resume.add_argument("run_id")
-    resume.add_argument("--repo", default=".")
-    resume.add_argument("--extend", default=None, help="extend the timed-out phase budget")
-    resume.set_defaults(func=cmd_resume)
-
-    stop = sub.add_parser("stop", help="stop the active run")
-    stop.add_argument("--repo", default=".")
-    stop.add_argument("--run")
-    stop.set_defaults(func=cmd_stop)
-
-    serve_parser = sub.add_parser("serve", help="HTTP daemon on loopback")
-    serve_parser.add_argument("--repo", default=".")
-    serve_parser.add_argument("--host", default="127.0.0.1")
-    serve_parser.add_argument("--port", type=int, default=47821)
-    serve_parser.set_defaults(func=cmd_serve)
-
-    status = sub.add_parser("status", help="progress table")
-    status.add_argument("--repo", default=".")
-    status.add_argument("--run")
-    status.add_argument("--format", choices=["md", "json"], default="md")
-    status.set_defaults(func=cmd_status)
-
-    watch = sub.add_parser("watch", help="live TUI (Rich Live)")
-    watch.add_argument("--repo", default=".")
-    watch.add_argument("--run")
-    watch.add_argument("--interval", type=float, default=1.0)
-    watch.add_argument("--no-fx", action="store_true", help="disable cinema effects")
-    watch.add_argument("--mini", action="store_true", help="print one plain status line and exit")
-    watch.add_argument("--hold", action="store_true", help="wait for Enter after a completed static deck (TTY only)")
-    watch.add_argument("--window", action="store_true", help="open the Cyber-Deck in a separate terminal (Windows)")
-    watch.set_defaults(func=cmd_watch)
-
-    report = sub.add_parser("report", help="in report.md")
-    report.add_argument("--repo", default=".")
-    report.add_argument("--run")
-    report.set_defaults(func=cmd_report)
-
-    detect_parser = sub.add_parser("detect", help="detect test runners in the repo")
-    detect_parser.add_argument("--repo", default=".")
-    detect_parser.add_argument("--json", action="store_true")
-    detect_parser.set_defaults(func=cmd_detect)
-
-    audit = sub.add_parser(
-        "audit", help="read-only anti-slop audit and cleanliness score"
-    )
-    audit.add_argument(
-        "--anti-slop",
-        action="store_true",
-        help="run the core anti-slop gate (default)",
-    )
-    audit.add_argument(
-        "--all",
-        action="store_true",
-        help="scan every Python file instead of only changed files",
-    )
-    audit.add_argument(
-        "--changed-only",
-        action="store_true",
-        help="scan changed files only (default)",
-    )
-    audit.add_argument(
-        "--baseline",
-        nargs="?",
-        const="HEAD",
-        default="HEAD",
-        help="git revision for changed-file detection; a *.json value is treated as a baseline file",
-    )
-    audit.add_argument(
-        "--baseline-file",
-        default=None,
-        help="baseline JSON path (default: .waker/anti-slop-baseline.json)",
-    )
-    audit.add_argument(
-        "--no-baseline",
-        action="store_true",
-        help="ignore the baseline file",
-    )
-    audit.add_argument(
-        "--write-baseline",
-        action="store_true",
-        help="write current findings to the baseline file",
-    )
-    audit.add_argument(
-        "--format",
-        choices=["md", "json", "badge", "sarif"],
-        default="md",
-    )
-    audit.add_argument(
-        "--badge",
-        action="store_true",
-        help="print only the Markdown badge",
-    )
-    audit.add_argument(
-        "--tests",
-        action="store_true",
-        help="enable test-integrity rules (TEST001-008)",
-    )
-    audit.add_argument(
-        "--types",
-        action="store_true",
-        help="enable type-evidence rules (TYPE001-012)",
-    )
-    audit.add_argument(
-        "--comments",
-        action="store_true",
-        help="enable comment/suppression/stub rules",
-    )
-    audit.add_argument(
-        "--arch",
-        action="store_true",
-        help="enable architecture/layer/import-cycle rules",
-    )
-    audit.add_argument(
-        "--dead-code",
-        action="store_true",
-        help="enable dead-code and unused-import rules",
-    )
-    audit.add_argument(
-        "--deps",
-        action="store_true",
-        help="enable package/dependency allowlist rules",
-    )
-    audit.add_argument(
-        "--security",
-        action="store_true",
-        help="enable security rules",
-    )
-    audit.add_argument(
-        "--all-gates",
-        action="store_true",
-        help="enable every anti-slop gate family",
-    )
-    audit.add_argument(
-        "--fix",
-        action="store_true",
-        help="apply safe auto-fixes (TYPE007 safety note, single unused imports)",
-    )
-    audit.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="show auto-fix results without writing files",
-    )
-    audit.add_argument(
-        "--external",
-        action="store_true",
-        help="run optional installed oxlint/eslint adapters for JS/TS files",
-    )
-    audit.add_argument(
-        "--strict",
-        action="store_true",
-        help="make warnings exit 2 as well",
-    )
-    audit.add_argument("--paths", action="append", default=None)
-    audit.add_argument("--exclude", action="append", default=None)
-    audit.add_argument("--max-function-lines", type=int, default=None)
-    audit.add_argument("--max-module-lines", type=int, default=None)
-    audit.add_argument("--max-complexity", type=int, default=None)
-    audit.add_argument("--max-nesting", type=int, default=None)
-    audit.add_argument("--max-parameters", type=int, default=None)
-    audit.add_argument("--repo", default=".")
-    audit.set_defaults(func=cmd_audit)
-
-    vault_parser = sub.add_parser("vault", help="Hidden test vault (blind evaluation)")
-    vault_sub = vault_parser.add_subparsers(dest="vault_command", required=True)
-
-    v_init = vault_sub.add_parser("init", help="create a vault outside the repo")
-    v_init.add_argument("--repo", default=".")
-    v_init.add_argument("--id", default=None)
-    v_init.add_argument("--vault-dir", default=None)
-    v_init.add_argument("--json", action="store_true")
-    v_init.set_defaults(func=cmd_vault_init)
-
-    v_add = vault_sub.add_parser("add", help="add test files to a suite")
-    v_add.add_argument("--vault", required=True)
-    v_add.add_argument("--suite", required=True)
-    v_add.add_argument("--task", default=None)
-    v_add.add_argument("--baseline", choices=["red", "green"], default="red")
-    v_add.add_argument("--timeout", type=int, default=120)
-    v_add.add_argument("--leak", choices=["minimal", "message"], default="message")
-    v_add.add_argument("--vault-dir", default=None)
-    v_add.add_argument("--json", action="store_true")
-    v_add.add_argument("files", nargs="+")
-    v_add.set_defaults(func=cmd_vault_add)
-
-    v_list = vault_sub.add_parser("list", help="list suites in the vault")
-    v_list.add_argument("--vault", required=True)
-    v_list.add_argument("--vault-dir", default=None)
-    v_list.add_argument("--json", action="store_true")
-    v_list.set_defaults(func=cmd_vault_list)
-
-    v_rm = vault_sub.add_parser("rm", help="remove a suite from the vault")
-    v_rm.add_argument("--vault", required=True)
-    v_rm.add_argument("--suite", required=True)
-    v_rm.add_argument("--yes", action="store_true")
-    v_rm.add_argument("--vault-dir", default=None)
-    v_rm.set_defaults(func=cmd_vault_rm)
-
-    v_val = vault_sub.add_parser("validate", help="validate the suite on the baseline")
-    v_val.add_argument("--vault", required=True)
-    v_val.add_argument("--repo", default=".")
-    v_val.add_argument("--suite", default=None)
-    v_val.add_argument("--runs", type=int, default=2)
-    v_val.add_argument("--vault-dir", default=None)
-    v_val.add_argument("--json", action="store_true")
-    v_val.set_defaults(func=cmd_vault_validate)
-
-    doctor = sub.add_parser("doctor", help="check the environment and adapter tier")
-    doctor.add_argument("--json", action="store_true")
-    doctor.add_argument("--inject-test", action="store_true", help="self-test PTY keystroke injection")
-    doctor.set_defaults(func=cmd_doctor)
-
-    dash = sub.add_parser("dashboard", help="HTML dashboard (static or live)")
-    dash.add_argument("--repo", default=".")
-    dash.add_argument("--run")
-    dash.add_argument("--out", default=None, help="write a static HTML file")
-    dash.add_argument("--host", default="127.0.0.1")
-    dash.add_argument("--port", type=int, default=47822)
-    dash.add_argument("--open", dest="open_browser", action="store_true")
-    dash.set_defaults(func=cmd_dashboard)
-
-    skill = sub.add_parser("install-skill", help="install the skill for a chat CLI")
-    skill.add_argument("--for", dest="provider", choices=list(PROVIDERS), required=True)
-    skill.add_argument("--dir", default=".")
-    skill.add_argument("--global", dest="global_", action="store_true")
-    skill.set_defaults(func=cmd_install_skill)
-
-    setup = sub.add_parser("setup", help="detect installed CLIs and install the skill (one command)")
-    setup.add_argument("--for", dest="providers", action="append", choices=list(PROVIDERS))
-    setup.add_argument("--dir", default=".")
-    setup.add_argument("--local", action="store_true", help="install into the current repo instead of home")
-    setup.add_argument("--dry-run", action="store_true")
-    setup.set_defaults(func=cmd_setup)
-
-    return parser
 
 
 def main(argv: list[str] | None = None) -> int:

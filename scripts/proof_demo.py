@@ -69,12 +69,7 @@ def run(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
     return result
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dir", default=None)
-    args = parser.parse_args()
-
-    demo = Path(args.dir or tempfile.mkdtemp(prefix="waker-proof-"))
+def _prepare_demo(demo: Path) -> None:
     if demo.exists():
         force_rmtree(demo)
     (demo / "src").mkdir(parents=True)
@@ -92,8 +87,9 @@ def main() -> int:
     ):
         subprocess.run(command, capture_output=True, check=False)
 
+
+def _create_vault(demo: Path, vault_base: Path) -> str:
     banner("STEP 1 · create hidden vault outside the repo: suite a for T1, suite b for T2")
-    vault_base = demo.parent / (demo.name + "-vaults")
     init = run(
         [WAKER, "vault", "init", "--repo", str(demo), "--vault-dir", str(vault_base), "--json"],
         demo,
@@ -132,7 +128,9 @@ def main() -> int:
          "--vault-dir", str(vault_base)],
         demo,
     )
+    return vault_id
 
+def _write_contract(demo: Path) -> None:
     banner("STEP 2 · the contract: 2 tasks, each with public verify + blind suite")
     tasks = {
         "tasks": [
@@ -158,6 +156,8 @@ def main() -> int:
     print((demo / "tasks.yaml").read_text(encoding="utf-8"))
     run([WAKER, "lint", "--tasks", "tasks.yaml", "--repo", "."], demo)
 
+
+def _run_agent(demo: Path, vault_base: Path, vault_id: str) -> None:
     banner("STEP 3 · run: lazy agent does T1, stops; waker catches it and wakes it")
     agent = subprocess.list2cmdline(
         [PY, str(FAKE), "--mode", "lazy", "--repo", "."]
@@ -170,10 +170,14 @@ def main() -> int:
     )
     print("\nrun exit code:", result.returncode)
 
+
+def _show_recorded(demo: Path) -> None:
     banner("STEP 4 · what was recorded (status + report)")
     run([WAKER, "status", "--repo", "."], demo)
     run([WAKER, "report", "--repo", "."], demo)
 
+
+def _show_audit(demo: Path) -> str:
     banner("STEP 5 · audit trail + the wake prompt that named the missing task")
     runs_dir = demo / ".waker" / "runs"
     run_id = max(runs_dir.iterdir(), key=lambda p: p.stat().st_mtime).name
@@ -195,7 +199,21 @@ def main() -> int:
         errors="replace",
     )
     print(log.stdout.rstrip())
+    return run_id
 
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dir", default=None)
+    args = parser.parse_args()
+
+    demo = Path(args.dir or tempfile.mkdtemp(prefix="waker-proof-"))
+    _prepare_demo(demo)
+    vault_base = demo.parent / (demo.name + "-vaults")
+    vault_id = _create_vault(demo, vault_base)
+    _write_contract(demo)
+    _run_agent(demo, vault_base, vault_id)
+    _show_recorded(demo)
+    run_id = _show_audit(demo)
     banner("DONE")
     print("demo repo :", demo)
     print("vault base:", vault_base)

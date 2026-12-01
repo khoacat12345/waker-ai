@@ -85,6 +85,33 @@ DEFAULT_SEVERITY = {
 }
 
 
+_TUPLE_FIELDS = (
+    "paths",
+    "exclude",
+    "is_test_paths",
+    "dependency_allow",
+    "manifest_paths",
+)
+_MAPPING_TUPLE_FIELDS = ("layers", "allow_imports")
+
+
+def _normalise_config(data: dict[str, Any]) -> dict[str, Any]:
+    for key in _TUPLE_FIELDS:
+        if key in data:
+            data[key] = tuple(data[key])
+    for key in _MAPPING_TUPLE_FIELDS:
+        if key in data:
+            data[key] = {
+                str(name): tuple(value)
+                for name, value in dict(data[key] or {}).items()
+            }
+    if "severity" in data:
+        merged = dict(DEFAULT_SEVERITY)
+        merged.update(dict(data["severity"] or {}))
+        data["severity"] = merged
+    return data
+
+
 @dataclass
 class AntiSlopConfig:
     enabled: bool = True
@@ -179,34 +206,11 @@ class AntiSlopConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "AntiSlopConfig":
-        data = dict(data or {})
+        data = _normalise_config(dict(data or {}))
         known = set(cls.__dataclass_fields__)
         unknown = sorted(set(data) - known)
         if unknown:
             raise ValueError(f"unknown anti_slop keys: {', '.join(unknown)}")
-        if "paths" in data:
-            data["paths"] = tuple(data["paths"])
-        if "exclude" in data:
-            data["exclude"] = tuple(data["exclude"])
-        if "is_test_paths" in data:
-            data["is_test_paths"] = tuple(data["is_test_paths"])
-        if "layers" in data:
-            data["layers"] = {
-                str(key): tuple(value) for key, value in dict(data["layers"] or {}).items()
-            }
-        if "allow_imports" in data:
-            data["allow_imports"] = {
-                str(key): tuple(value)
-                for key, value in dict(data["allow_imports"] or {}).items()
-            }
-        if "dependency_allow" in data:
-            data["dependency_allow"] = tuple(data["dependency_allow"])
-        if "manifest_paths" in data:
-            data["manifest_paths"] = tuple(data["manifest_paths"])
-        if "severity" in data:
-            merged = dict(DEFAULT_SEVERITY)
-            merged.update(dict(data["severity"] or {}))
-            data["severity"] = merged
         cfg = cls(**data)
         cfg.validate()
         return cfg

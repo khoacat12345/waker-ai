@@ -168,6 +168,92 @@ def generate_constraint_check(term: str) -> str:
     )
 
 
+def _is_question(desc: str) -> bool:
+    return (
+        desc.endswith("?")
+        or _contains_any(desc, UNKNOWN_MARKERS)
+        or _contains_any(desc, CREDENTIAL_MARKERS)
+    )
+
+
+def _depends_on(meta: dict[str, str]) -> list[str]:
+    return [
+        part.strip()
+        for part in (meta.get("depends_on") or "").split(",")
+        if part.strip()
+    ]
+
+
+def _append_constraint(
+    bundle: PlanBundle,
+    desc: str,
+    meta: dict[str, str],
+    raw: str,
+    phase: str | None,
+    index: int,
+) -> int:
+    term = _constraint_term(desc)
+    check = meta.get("check") or (
+        generate_constraint_check(term) if term else None
+    )
+    bundle.constraints.append(
+        Task(
+            id=f"C{index}",
+            desc=desc,
+            kind="constraint",
+            check=check,
+            phase=phase,
+            source=[raw],
+        )
+    )
+    return index
+
+
+def _append_question(
+    bundle: PlanBundle,
+    desc: str,
+    index: int,
+) -> int:
+    kind = (
+        "credential"
+        if _contains_any(desc, CREDENTIAL_MARKERS)
+        else "clarify"
+    )
+    bundle.questions.append(
+        Question(
+            id=f"Q{index}",
+            kind=kind,
+            text=f"Needs clarification: {desc}",
+            options=[],
+        )
+    )
+    return index
+
+
+def _append_work(
+    bundle: PlanBundle,
+    desc: str,
+    raw: str,
+    phase: str | None,
+    scope: list[str],
+    verify: str | None,
+    meta: dict[str, str],
+    index: int,
+) -> int:
+    bundle.tasks.append(
+        Task(
+            id=f"T{index}",
+            desc=desc,
+            scope=scope or None or [],
+            verify=verify,
+            phase=phase,
+            depends_on=_depends_on(meta),
+            source=[raw],
+        )
+    )
+    return index
+
+
 def parse_prompt(prompt: str) -> PlanBundle:
     """Parse a free-form prompt into the four buckets. Deterministic, 0 token."""
     bundle = PlanBundle()
@@ -179,78 +265,118 @@ def parse_prompt(prompt: str) -> PlanBundle:
         unit = BULLET_RE.sub("", raw).strip()
         if not unit:
             continue
-
         phase = None
         phase_match = PHASE_RE.match(unit)
         if phase_match:
             phase = phase_match.group(1)
             unit = phase_match.group(2).strip()
-
         desc, meta = _extract_meta(unit)
         desc = desc.strip()
         if not desc and not meta:
             continue
-
         phase = meta.get("phase", phase)
         scope = _parse_scope(meta.get("scope"))
         verify = meta.get("verify") or meta.get("test")
 
         if _contains_any(desc, CONSTRAINT_MARKERS):
             constraint_index += 1
-            term = _constraint_term(desc)
-            check = meta.get("check") or (generate_constraint_check(term) if term else None)
-            bundle.constraints.append(
-                Task(
-                    id=f"C{constraint_index}",
-                    desc=desc,
-                    kind="constraint",
-                    check=check,
-                    phase=phase,
-                    source=[raw],
-                )
+            _append_constraint(
+                bundle, desc, meta, raw, phase, constraint_index
             )
-            continue
-
-        if (
-            desc.endswith("?")
-            or _contains_any(desc, UNKNOWN_MARKERS)
-            or _contains_any(desc, CREDENTIAL_MARKERS)
-        ):
+        elif _is_question(desc):
             question_index += 1
-            kind = "credential" if _contains_any(desc, CREDENTIAL_MARKERS) else "clarify"
-            bundle.questions.append(
-                Question(
-                    id=f"Q{question_index}",
-                    kind=kind,
-                    text=f"Needs clarification: {desc}",
-                    options=[],
-                )
-            )
-            continue
-
-        if _contains_any(desc, PREFERENCE_MARKERS):
+            _append_question(bundle, desc, question_index)
+        elif _contains_any(desc, PREFERENCE_MARKERS):
             bundle.preferences.append(desc)
-            continue
-
-        work_index += 1
-        depends_on = [
-            part.strip()
-            for part in (meta.get("depends_on") or "").split(",")
-            if part.strip()
-        ]
-        bundle.tasks.append(
-            Task(
-                id=f"T{work_index}",
-                desc=desc,
-                scope=scope or None or [],
-                verify=verify,
-                phase=phase,
-                depends_on=depends_on,
-                source=[raw],
+        else:
+            work_index += 1
+            _append_work(
+                bundle,
+                desc,
+                raw,
+                phase,
+                scope,
+                verify,
+                meta,
+                work_index,
             )
-        )
-
     return bundle
+
+
+def _flush_plan_task(
+    bundle: PlanBundle,
+    current: dict[str, Any] | None,
+    counters: list[int],
+) -> None:
+    if current is None:
+        return
+    kind = current.get("kind", "work")
+    if kind == "constraint":
+        counters[1] += 1
+        task_id = current.get("id") or f"C{counters[1]}"
+    else:
+        counters[0] += 1
+        task_id = current.get("id") or f"T{counters[0]}"
+    task = Task(
+        id=task_id,
+        desc=current.get("desc", ""),
+        scope=current.get("scope", []),
+        verify=current.get("verify"),
+        check=current.get("check"),
+        kind=kind,
+        phase=current.get("phase"),
+        depends_on=current.get("depends_on", []),
+        test_writer=bool(current.get("test_writer")),
+        source=[current.get("source", "")],
+    )
+    (bundle.constraints if kind == "constraint" else bundle.tasks).append(task)
+
+
+def _plan_heading(stripped: str) -> dict[str, Any]:
+    heading = stripped[3:].strip()
+    phase = None
+    phase_match = re.search(r"\(phase:\s*([^)]+)\)", heading, re.IGNORECASE)
+    if phase_match:
+        phase = phase_match.group(1).strip()
+        heading = heading[: phase_match.start()].strip()
+    id_match = re.match(r"^([TC]\d+)\s*[\u2014\-:\u2013]\s*(.+)$", heading)
+    task_id, desc = (
+        (id_match.group(1), id_match.group(2))
+        if id_match
+        else (None, heading)
+    )
+    return {
+        "id": task_id,
+        "desc": desc,
+        "phase": phase,
+        "source": stripped,
+        "kind": "constraint" if (task_id or "").startswith("C") else "work",
+    }
+
+
+def _apply_plan_meta(current: dict[str, Any], stripped: str) -> None:
+    item = stripped.lstrip("-* ").strip()
+    key, _, value = item.partition(":")
+    key = key.strip().lower()
+    value = value.strip()
+    if key == "scope":
+        current["scope"] = _parse_scope(value)
+    elif key in ("verify", "test"):
+        current["verify"] = value
+    elif key == "check":
+        current["check"] = value
+    elif key == "phase":
+        current["phase"] = value
+    elif key == "type":
+        current["kind"] = (
+            "constraint" if value.lower() == "constraint" else "work"
+        )
+    elif key == "test_writer":
+        current["test_writer"] = value.lower() in ("1", "true", "yes")
+    elif key == "depends_on":
+        current["depends_on"] = [
+            part.strip() for part in value.split(",") if part.strip()
+        ]
 
 
 def parse_plan_markdown(text: str) -> PlanBundle:
@@ -260,81 +386,15 @@ def parse_plan_markdown(text: str) -> PlanBundle:
     """
     bundle = PlanBundle()
     current: dict[str, Any] | None = None
-    auto_work = 0
-    auto_constraint = 0
-
-    def flush() -> None:
-        nonlocal current, auto_work, auto_constraint
-        if current is None:
-            return
-        kind = current.get("kind", "work")
-        if kind == "constraint":
-            auto_constraint += 1
-            task_id = current.get("id") or f"C{auto_constraint}"
-        else:
-            auto_work += 1
-            task_id = current.get("id") or f"T{auto_work}"
-        task = Task(
-            id=task_id,
-            desc=current.get("desc", ""),
-            scope=current.get("scope", []),
-            verify=current.get("verify"),
-            check=current.get("check"),
-            kind=kind,
-            phase=current.get("phase"),
-            depends_on=current.get("depends_on", []),
-            test_writer=bool(current.get("test_writer")),
-            source=[current.get("source", "")],
-        )
-        (bundle.constraints if kind == "constraint" else bundle.tasks).append(task)
-        current = None
-
+    counters = [0, 0]
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("## "):
-            flush()
-            heading = stripped[3:].strip()
-            phase = None
-            phase_match = re.search(r"\(phase:\s*([^)]+)\)", heading, re.IGNORECASE)
-            if phase_match:
-                phase = phase_match.group(1).strip()
-                heading = heading[: phase_match.start()].strip()
-            id_match = re.match(r"^([TC]\d+)\s*[\u2014\-:\u2013]\s*(.+)$", heading)
-            if id_match:
-                task_id, desc = id_match.group(1), id_match.group(2)
-            else:
-                task_id, desc = None, heading
-            current = {
-                "id": task_id,
-                "desc": desc,
-                "phase": phase,
-                "source": stripped,
-                "kind": "constraint" if (task_id or "").startswith("C") else "work",
-            }
-            continue
-
-        if current is None or not stripped.startswith(("-", "*")):
-            continue
-
-        item = stripped.lstrip("-* ").strip()
-        key, _, value = item.partition(":")
-        key = key.strip().lower()
-        value = value.strip()
-        if key == "scope":
-            current["scope"] = _parse_scope(value)
-        elif key in ("verify", "test"):
-            current["verify"] = value
-        elif key == "check":
-            current["check"] = value
-        elif key == "phase":
-            current["phase"] = value
-        elif key == "type":
-            current["kind"] = "constraint" if value.lower() == "constraint" else "work"
-        elif key == "test_writer":
-            current["test_writer"] = value.lower() in ("1", "true", "yes")
-        elif key == "depends_on":
-            current["depends_on"] = [p.strip() for p in value.split(",") if p.strip()]
-    flush()
+            _flush_plan_task(bundle, current, counters)
+            current = _plan_heading(stripped)
+        elif current is not None and stripped.startswith(("-", "*")):
+            _apply_plan_meta(current, stripped)
+    _flush_plan_task(bundle, current, counters)
     return bundle
 
 
@@ -578,98 +638,117 @@ def _repo_files(repo: str | Path) -> list[str]:
     ]
 
 
-def lint_tasks(tasks: list[Task], repo: str | Path | None = None) -> list[LintIssue]:
-    """Mechanical contract validation. No LLM, no guessing."""
+def _lint_requirements(task: Task) -> list[LintIssue]:
+    if task.kind == "work":
+        issues: list[LintIssue] = []
+        if not task.scope:
+            issues.append(
+                LintIssue(
+                    "error",
+                    task.id,
+                    "missing `scope` (cannot tell which files belong to this task)",
+                )
+            )
+        if not task.verify:
+            issues.append(
+                LintIssue(
+                    "error",
+                    task.id,
+                    "missing `verify` (no command to prove completion)",
+                )
+            )
+        return issues
+    if not task.command:
+        return [
+            LintIssue(
+                "error",
+                task.id,
+                "constraint is missing `check` or `verify`",
+            )
+        ]
+    return []
+
+
+def _lint_blind(task: Task) -> list[LintIssue]:
+    if not task.blind:
+        return []
+    if not isinstance(task.blind, dict):
+        return [LintIssue("error", task.id, "`blind` must be a mapping")]
     issues: list[LintIssue] = []
-    seen: dict[str, Task] = {}
-    repo_files = _repo_files(repo) if repo else None
+    if not task.blind.get("suite"):
+        issues.append(LintIssue("error", task.id, "`blind.suite` is missing"))
+    if task.blind.get("baseline", "red") not in ("red", "green"):
+        issues.append(
+            LintIssue("error", task.id, "`blind.baseline` must be red|green")
+        )
+    if task.blind.get("leak", "message") not in ("minimal", "message"):
+        issues.append(
+            LintIssue("error", task.id, "`blind.leak` must be minimal|message")
+        )
+    if not task.verify:
+        issues.append(
+            LintIssue(
+                "error",
+                task.id,
+                "blind task needs a public `verify` smoke test",
+            )
+        )
+    return issues
 
-    for task in tasks:
-        if task.id in seen:
-            issues.append(LintIssue("error", task.id, "duplicate id"))
-        seen[task.id] = task
 
-        if task.kind == "work":
-            if not task.scope:
-                issues.append(
-                    LintIssue("error", task.id, "missing `scope` (cannot tell which files belong to this task)")
-                )
-            if not task.verify:
-                issues.append(
-                    LintIssue("error", task.id, "missing `verify` (no command to prove completion)")
-                )
-        else:
-            if not task.command:
-                issues.append(
-                    LintIssue("error", task.id, "constraint is missing `check` or `verify`")
-                )
+def _lint_command(task: Task, repo_files: list[str] | None) -> list[LintIssue]:
+    command = (task.command or "").strip()
+    if not command:
+        return []
+    issues: list[LintIssue] = []
+    lowered = command.lower()
+    if lowered in TRIVIAL_VERIFY or lowered.startswith("echo "):
+        issues.append(
+            LintIssue(
+                "error",
+                task.id,
+                f"verify is too weak (`{command}`) - it checks nothing",
+            )
+        )
+    looks_like_tests = any(
+        token in lowered for token in ("pytest", "npm test", "go test", "cargo test")
+    )
+    if (
+        repo_files is not None
+        and "python -c" not in command
+        and looks_like_tests
+        and not any("test" in item.lower() for item in repo_files)
+    ):
+        issues.append(
+            LintIssue("warning", task.id, "no test files found in the repo")
+        )
+    return issues
 
-        if task.blind:
-            if not isinstance(task.blind, dict):
-                issues.append(LintIssue("error", task.id, "`blind` must be a mapping"))
-            else:
-                if not task.blind.get("suite"):
-                    issues.append(LintIssue("error", task.id, "`blind.suite` is missing"))
-                if task.blind.get("baseline", "red") not in ("red", "green"):
-                    issues.append(
-                        LintIssue("error", task.id, "`blind.baseline` must be red|green")
-                    )
-                if task.blind.get("leak", "message") not in ("minimal", "message"):
-                    issues.append(
-                        LintIssue("error", task.id, "`blind.leak` must be minimal|message")
-                    )
-                if not task.verify:
-                    issues.append(
-                        LintIssue(
-                            "error",
-                            task.id,
-                            "blind task needs a public `verify` smoke test",
-                        )
-                    )
 
-        command = (task.command or "").strip()
-        if command:
-            if command.lower() in TRIVIAL_VERIFY or command.lower().startswith("echo "):
-                issues.append(
-                    LintIssue(
-                        "error",
-                        task.id,
-                        f"verify is too weak (`{command}`) - it checks nothing",
-                    )
-                )
-            if repo_files is not None and "python -c" not in command:
-                # Only warn for shell commands that look like test runners.
-                lowered = command.lower()
-                if any(token in lowered for token in ("pytest", "npm test", "go test", "cargo test")):
-                    if not any("test" in f.lower() for f in repo_files):
-                        issues.append(
-                            LintIssue(
-                                "warning",
-                                task.id,
-                                "no test files found in the repo",
-                            )
-                        )
+def _lint_scope(task: Task, repo_files: list[str] | None) -> list[LintIssue]:
+    if not task.scope or repo_files is None:
+        return []
+    checkable = [
+        pattern
+        for pattern in task.scope
+        if any(ch in pattern for ch in "*?[") or not Path(pattern).suffix
+    ]
+    if not checkable:
+        return []
+    hits = [path for path in repo_files if globs.matches_any(path, checkable)]
+    if hits:
+        return []
+    return [
+        LintIssue(
+            "warning",
+            task.id,
+            f"scope matches no existing files: {checkable}",
+        )
+    ]
 
-        if task.scope and repo_files is not None:
-            # A concrete file that does not exist yet is a new artifact, not a
-            # broken glob. Only warn for directory-ish / wildcard scopes.
-            checkable = [
-                pattern
-                for pattern in task.scope
-                if any(ch in pattern for ch in "*?[") or not Path(pattern).suffix
-            ]
-            if checkable:
-                hits = [f for f in repo_files if globs.matches_any(f, checkable)]
-                if not hits:
-                    issues.append(
-                        LintIssue(
-                            "warning",
-                            task.id,
-                            f"scope matches no existing files: {checkable}",
-                        )
-                    )
 
-    work = [t for t in tasks if t.kind == "work" and t.scope]
+def _lint_overlaps(work: list[Task]) -> list[LintIssue]:
+    issues: list[LintIssue] = []
     for index, left in enumerate(work):
         for right in work[index + 1 :]:
             for a in left.scope:
@@ -685,35 +764,62 @@ def lint_tasks(tasks: list[Task], repo: str | Path | None = None) -> list[LintIs
     return issues
 
 
-def _lint_phases(bundle: PlanBundle) -> list[LintIssue]:
+def lint_tasks(tasks: list[Task], repo: str | Path | None = None) -> list[LintIssue]:
+    """Mechanical contract validation. No LLM, no guessing."""
     issues: list[LintIssue] = []
-    phases = bundle.phases
-    if len(phases) > 6:
-        issues.append(LintIssue("error", None, "contract has more than 6 phases"))
+    seen: dict[str, Task] = {}
+    repo_files = _repo_files(repo) if repo else None
+    for task in tasks:
+        if task.id in seen:
+            issues.append(LintIssue("error", task.id, "duplicate id"))
+        seen[task.id] = task
+        issues.extend(_lint_requirements(task))
+        issues.extend(_lint_blind(task))
+        issues.extend(_lint_command(task, repo_files))
+        issues.extend(_lint_scope(task, repo_files))
+    work = [task for task in tasks if task.kind == "work" and task.scope]
+    issues.extend(_lint_overlaps(work))
+    return issues
 
-    seen: set[str] = set()
-    counts = {phase.id: 0 for phase in phases}
+
+def _lint_phase_headers(
+    phases: list[PhaseSpec],
+    seen: set[str],
+) -> tuple[list[LintIssue], list[str | int | float]]:
+    issues: list[LintIssue] = []
     valid_budgets: list[str | int | float] = []
     for phase in phases:
         if not phase.id or phase.id == "P?":
             issues.append(LintIssue("error", None, "phase is missing `id`"))
         elif phase.id in seen:
-            issues.append(LintIssue("error", None, f"duplicate phase id `{phase.id}`"))
+            issues.append(
+                LintIssue("error", None, f"duplicate phase id `{phase.id}`")
+            )
         else:
             seen.add(phase.id)
-
         if not phase.name.strip():
-            issues.append(LintIssue("error", None, f"phase `{phase.id}` is missing `name`"))
+            issues.append(
+                LintIssue("error", None, f"phase `{phase.id}` is missing `name`")
+            )
         if phase.budget is None or phase.budget == "":
-            issues.append(LintIssue("error", None, f"phase `{phase.id}` is missing `budget`"))
+            issues.append(
+                LintIssue("error", None, f"phase `{phase.id}` is missing `budget`")
+            )
+            continue
+        try:
+            phase.budget_seconds
+        except ValueError as exc:
+            issues.append(LintIssue("error", None, f"phase `{phase.id}`: {exc}"))
         else:
-            try:
-                phase.budget_seconds
-            except ValueError as exc:
-                issues.append(LintIssue("error", None, f"phase `{phase.id}`: {exc}"))
-            else:
-                valid_budgets.append(phase.budget)
+            valid_budgets.append(phase.budget)
+    return issues, valid_budgets
 
+
+def _lint_phase_assignments(
+    bundle: PlanBundle,
+    counts: dict[str, int],
+) -> list[LintIssue]:
+    issues: list[LintIssue] = []
     for task in bundle.all_tasks():
         if task.phase not in counts:
             issues.append(
@@ -725,17 +831,46 @@ def _lint_phases(bundle: PlanBundle) -> list[LintIssue]:
             )
         else:
             counts[task.phase] += 1
+    return issues
 
-    for phase in phases:
-        if counts.get(phase.id, 0) == 0:
-            issues.append(LintIssue("error", None, f"phase `{phase.id}` is empty"))
 
-    if len(valid_budgets) == len(phases):
-        try:
-            validate_phase_budget(valid_budgets, bundle.profile or DEFAULT_PROFILE)
-        except (TypeError, ValueError) as exc:
-            issues.append(LintIssue("error", None, f"phase budget invalid: {exc}"))
+def _lint_empty_phases(
+    phases: list[PhaseSpec],
+    counts: dict[str, int],
+) -> list[LintIssue]:
+    return [
+        LintIssue("error", None, f"phase `{phase.id}` is empty")
+        for phase in phases
+        if counts.get(phase.id, 0) == 0
+    ]
 
+
+def _lint_budget_total(
+    phases: list[PhaseSpec],
+    valid_budgets: list[str | int | float],
+    profile: str | None,
+) -> list[LintIssue]:
+    if len(valid_budgets) != len(phases):
+        return []
+    try:
+        validate_phase_budget(valid_budgets, profile or DEFAULT_PROFILE)
+    except (TypeError, ValueError) as exc:
+        return [LintIssue("error", None, f"phase budget invalid: {exc}")]
+    return []
+
+
+def _lint_phases(bundle: PlanBundle) -> list[LintIssue]:
+    issues: list[LintIssue] = []
+    phases = bundle.phases
+    if len(phases) > 6:
+        issues.append(LintIssue("error", None, "contract has more than 6 phases"))
+    seen: set[str] = set()
+    header_issues, valid_budgets = _lint_phase_headers(phases, seen)
+    issues.extend(header_issues)
+    counts = {phase.id: 0 for phase in phases}
+    issues.extend(_lint_phase_assignments(bundle, counts))
+    issues.extend(_lint_empty_phases(phases, counts))
+    issues.extend(_lint_budget_total(phases, valid_budgets, bundle.profile))
     return issues
 
 
