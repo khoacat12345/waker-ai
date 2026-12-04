@@ -2,6 +2,43 @@
 
 All notable changes to `waker-ai`.
 
+## v2.3.2 - 2026-12-04
+
+**Integrity hardening: test-config protection, daemon auth, explicit checkpoints, and contract tamper diagnosis.**
+
+### Added
+
+- **Test config integrity:** test configuration files are now hashed separately
+  from test source. Default guarded paths include `pyproject.toml`,
+  `pytest.ini`, `tox.ini`, `setup.cfg`, `**/conftest.py` and
+  `**/sitecustomize.py`. New `--test-globs` and `--test-config-globs` flags
+  can tune the protected set.
+- **Daemon authentication:** `waker serve` refuses non-loopback binds without
+  a bearer token. Tokens can be supplied with `--token` or
+  `WAKER_DAEMON_TOKEN`; `start`, `stop`, `status` and `runs` are protected.
+- **Explicit checkpoint modes:** `--checkpoint auto|off|required`.
+  `auto` preserves the old convenience behavior, `off` disables automatic git
+  commits, and `required` stops the run when a checkpoint cannot be created.
+- **Contract tamper diagnosis:** changing the frozen contract file now produces
+  `CONTRACT_TAMPER`, a terminal diagnosis with exit code `8`.
+
+### Fixed
+
+- Test-config changes (`pyproject.toml`, root `conftest.py`,
+  `sitecustomize.py`, etc.) are now detected and restored like test-source
+  changes.
+- Checkpoint failures are no longer silent: they emit `checkpoint_error` and,
+  in `required` mode, fail closed.
+- Contract hash mismatches are no longer reported as generic
+  `PARTIAL`/`THRASH`/`TIMEOUT` outcomes.
+
+### Verification
+
+- Full pytest suite: **387 passed, 1 skipped** (388 collected,
+  811.62s); the skip is the opt-in real-OpenCode E2E.
+- `python -m build`: `waker_ai-2.3.2.tar.gz` + wheel.
+- `twine check dist/waker_ai-2.3.2*`: both artifacts PASSED.
+
 ## v2.3.1 - 2026-11-27
 
 **Phase completion history, lifecycle events, and all-phase visibility.**

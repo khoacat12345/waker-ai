@@ -440,23 +440,25 @@ Phase reports: `.waker/runs/phase1_report.md`, `phase2_report.md`, `phase3_repor
 
 ## Status
 
-**v2.3.1 — Phase completion reporting and all-phase visibility** — plus
-the phase-budget enforcement, resumable extensions, default-on deterministic
-AST anti-slop watchdog, chatbox Grill-Me, timeout profiles, baseline tracking,
-selective rollback, SARIF, and the Rich Cyber-Deck.
+**v2.3.2 - Integrity hardening** - test-config protection, daemon auth,
+explicit checkpoints, and contract tamper diagnosis, on top of the v2.3.1
+phase-visibility work, phase-budget enforcement, deterministic AST anti-slop
+watchdog, chatbox Grill-Me, timeout profiles, baseline tracking, selective
+rollback, SARIF, and the Rich Cyber-Deck.
 
 Maturity:
 
-- **Anti-Slop gate** — Python stdlib only; 30+ rules; full pytest suite green.
-- **OpenCode T1** — live E2E verified.
-- **Claude T1** — beta: command/stream/permission handling unit-tested, no live
+- **Anti-Slop gate** - Python stdlib only; 30+ rules; full pytest suite green.
+- **OpenCode T1** - live E2E verified.
+- **Claude T1** - beta: command/stream/permission handling unit-tested, no live
   CI run yet (the CLI is not installed on the build runner).
-- **PTY T3** — Windows only; POSIX support is planned.
-- **Cost guard** — exact for OpenCode, best-effort for Claude, 0 for generic/PTY.
+- **PTY T3** - Windows only; POSIX support is planned.
+- **Cost guard** - exact for OpenCode, best-effort for Claude, 0 for generic/PTY.
+- **Integrity guards** - test-config hashing, daemon bearer auth,
+  `--checkpoint auto|off|required`, and `CONTRACT_TAMPER` exit code 8.
 
-PyPI: **v2.3.1 is prepared for release**; v2.3.0 remains the published version
-until the v2.3.1 release is approved. `pip install --upgrade waker-ai` gets the
-latest published release. Pin `waker-ai==1.2.0` only for pre-anti-slop behavior.
+PyPI: **v2.3.1 is the latest published release**. v2.3.2 is prepared locally
+for the release gate and has not been merged, tagged, pushed, or published yet.
 
 ## License
 
