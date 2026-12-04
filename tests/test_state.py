@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from waker.state import (
+    CheckpointResult,
     RunState,
     checkpoint,
+    checkpoint_result,
     ensure_runtime_excluded,
     git_head,
     latest_run,
@@ -88,6 +90,14 @@ def test_checkpoint_commits_and_noops(repo: Path):
     assert commit
     assert commit == git_head(repo)
     assert checkpoint(repo, "again") is None
+
+
+def test_checkpoint_result_reports_noop(repo: Path):
+    result = checkpoint_result(repo, "nothing")
+    assert isinstance(result, CheckpointResult)
+    assert result.changed is False
+    assert result.commit is None
+    assert result.error == ""
 
 
 def test_latest_run_picks_newest(tmp_path: Path):

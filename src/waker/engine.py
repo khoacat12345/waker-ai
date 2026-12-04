@@ -28,11 +28,11 @@ from .models import (
     TurnResult,
 )
 from .state import (
+    CheckpointError,
     EventLog,
     RunPaths,
     RunState,
     acquire_run_lock,
-    checkpoint,
     ensure_runtime_excluded,
     file_sha256,
     git_dirty,
@@ -55,6 +55,8 @@ from .engine_support import (
     EngineConfig,
     _extend_timed_out_phase,
     build_adapter_from_state,
+    checkpoint_for_engine,
+    resume_phase_clock,
     write_prepare_events,
 )
 
@@ -68,6 +70,10 @@ class PhaseSeed:
 
 class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
     def __init__(self, config: EngineConfig, adapter: Adapter | None = None) -> None:
+        if config.checkpoint_mode not in {"auto", "off", "required"}:
+            raise ValueError(
+                f"invalid checkpoint mode: {config.checkpoint_mode!r}"
+            )
         self.config = config
         self.repo = Path(config.repo).resolve()
         self.adapter = adapter or GenericProcessAdapter(config.agent_command)
@@ -106,7 +112,7 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
 
     # ------------------------------------------------------------------ prepare
 
-    def _prepare_baseline(self) -> tuple[str, str, str]:
+    def _prepare_baseline(self, events: EventLog) -> tuple[str, str, str]:
         cfg = self.config
         if not is_git_repo(self.repo):
             raise RuntimeError(
@@ -115,7 +121,20 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             )
         ensure_runtime_excluded(self.repo)
         if git_dirty(self.repo):
-            checkpoint(self.repo, "waker: baseline")
+            if self.config.checkpoint_mode == "off":
+                events.append(
+                    "checkpoint_skipped",
+                    context="prepare",
+                    message="waker: baseline",
+                )
+            else:
+                checkpoint_for_engine(
+                    str(self.repo),
+                    self.config.checkpoint_mode,
+                    "waker: baseline",
+                    events=events,
+                    context="prepare",
+                )
         baseline_commit = git_head(self.repo)
         baseline_hash = evidence.hash_globs(self.repo, cfg.test_globs)
         baseline_config_hash = evidence.hash_globs(
@@ -219,15 +238,15 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
 
     def prepare(self) -> RunState:
         cfg = self.config
+        run_id = cfg.run_id or new_run_id()
+        paths = RunPaths(self.repo, run_id)
+        events = EventLog(paths.events)
         baseline_commit, baseline_hash, baseline_config_hash = (
-            self._prepare_baseline()
+            self._prepare_baseline(events)
         )
         contract_hash = self._contract_hash(cfg)
         all_tasks = [*cfg.tasks, *cfg.constraints]
-        run_id = cfg.run_id or new_run_id()
-        paths = RunPaths(self.repo, run_id)
         acquire_run_lock(paths, run_id)
-        events = EventLog(paths.events)
         initial_phase = cfg.phases[0].id if cfg.phases else None
         phase_now = time.time() if initial_phase else None
         phase_statuses = {phase.id: "pending" for phase in cfg.phases}
@@ -278,16 +297,6 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
         self.events = events
         self._capture_slop_baseline()
         return state
-
-    @staticmethod
-    def _resume_phase_clock(state: RunState, now: float) -> None:
-        if not state.phase_id or not state.phase_started_ts:
-            return
-        state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
-            state.phase_id, 0.0
-        ) + max(0.0, now - state.phase_started_ts)
-        state.phase_started_ts = now
-        state.mark_phase(state.phase_id, "running", started_at=now)
 
     @classmethod
     def from_run(
@@ -359,7 +368,7 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
 
         previous_status = state.status
         resume_now = time.time()
-        cls._resume_phase_clock(state, resume_now)
+        resume_phase_clock(state, resume_now)
         state.generation += 1
         state.elapsed_offset += state.elapsed
         state.started_ts = resume_now
@@ -569,8 +578,13 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
         kick: int,
         obs: Observation,
     ) -> None:
-        commit = checkpoint(self.repo, f"waker: kick-{kick}")
-        self.events.append("checkpoint", kick=kick, commit=commit)
+        checkpoint_for_engine(
+            str(self.repo),
+            self.config.checkpoint_mode,
+            f"waker: kick-{kick}",
+            events=self.events,
+            context="kick",
+        )
         state.prev_fingerprint = obs.prev_fingerprint
         state.last_fingerprint = obs.fingerprint
         state.fingerprint_streak = obs.same_fingerprint_streak
@@ -639,9 +653,21 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
                     return self._finish(state, diag, started)
                 self._advance_kick(state, kick, obs)
                 self._build_next_prompt(state, diag, obs, phase_warning)
+        except CheckpointError:
+            return self._finish(state, Diagnosis.BREAKER, started)
         except KeyboardInterrupt:
-            commit = checkpoint(self.repo, "waker: aborted")
-            self.events.append("aborted", commit=commit)
+            if self.config.checkpoint_mode != "off":
+                try:
+                    checkpoint_for_engine(
+                        str(self.repo),
+                        self.config.checkpoint_mode,
+                        "waker: aborted",
+                        events=self.events,
+                        context="abort",
+                    )
+                except CheckpointError:
+                    pass
+            self.events.append("aborted")
             return self._finish(state, Diagnosis.BREAKER, started, aborted=True)
 
     # ------------------------------------------------------------------ observe

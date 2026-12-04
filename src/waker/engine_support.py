@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -9,7 +10,14 @@ from typing import Any
 from .adapters.generic import GenericProcessAdapter
 from .budget import parse_duration
 from .models import PhaseSpec, Task
-from .state import EventLog, RunState, utcnow
+from .state import (
+    CheckpointError,
+    CheckpointResult,
+    EventLog,
+    RunState,
+    checkpoint_result,
+    utcnow,
+)
 
 
 DEFAULT_TEST_GLOBS = [
@@ -85,6 +93,7 @@ class EngineConfig:
     anti_slop: bool = True
     slop_config: object | None = None
     slop_baseline: bool = True
+    checkpoint_mode: str = "auto"  # auto | off | required
 
 
 def _extend_timed_out_phase(state: RunState, seconds: float) -> dict[str, Any]:
@@ -173,3 +182,56 @@ def write_prepare_events(
         budget=round(budget, 3) if budget is not None else None,
         at=utcnow(),
     )
+
+
+def resume_phase_clock(state: RunState, now: float) -> None:
+    if not state.phase_id or not state.phase_started_ts:
+        return
+    state.phase_elapsed[state.phase_id] = state.phase_elapsed.get(
+        state.phase_id, 0.0
+    ) + max(0.0, now - state.phase_started_ts)
+    state.phase_started_ts = now
+    state.mark_phase(state.phase_id, "running", started_at=now)
+
+
+def checkpoint_for_engine(
+    repo: str,
+    mode: str,
+    message: str,
+    *,
+    events: EventLog | None = None,
+    context: str = "kick",
+) -> CheckpointResult:
+    if mode == "off":
+        if events is not None:
+            events.append(
+                "checkpoint_skipped",
+                context=context,
+                message=message,
+            )
+        return CheckpointResult(None, False, "")
+    result = checkpoint_result(repo, message)
+    if result.error:
+        if events is not None:
+            events.append(
+                "checkpoint_error",
+                context=context,
+                message=message,
+                error=result.error,
+            )
+        print(
+            f"warning: checkpoint failed ({context}): {result.error}",
+            file=sys.stderr,
+        )
+        if mode == "required":
+            raise CheckpointError(result.error)
+        return result
+    if events is not None:
+        events.append(
+            "checkpoint",
+            context=context,
+            message=message,
+            commit=result.commit,
+            changed=result.changed,
+        )
+    return result

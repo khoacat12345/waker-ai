@@ -4,12 +4,20 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from conftest import exists_cmd, fake_agent, py
 
 from waker.engine import Engine, EngineConfig
 from waker.engine_support import DEFAULT_TEST_CONFIG_GLOBS
 from waker.models import Diagnosis, PhaseSpec, Task
-from waker.state import RunPaths, RunState
+from waker.state import (
+    CheckpointError,
+    CheckpointResult,
+    RunPaths,
+    RunState,
+    git_head,
+)
 
 
 def labels(repo: Path, run_id: str) -> list[str]:
@@ -131,6 +139,127 @@ def test_legacy_state_without_test_config_fields_loads(tmp_path: Path):
     state = RunState.load(path)
     assert state.test_config_globs == []
     assert state.baseline_test_config_hash == ""
+
+
+def test_prepare_dirty_tree_auto_checkpoint(repo: Path, tasks: list[Task]):
+    (repo / "uncommitted.txt").write_text("work", encoding="utf-8")
+    before = git_head(repo)
+
+    state = Engine(config(repo, tasks, "good")).prepare()
+    after = git_head(repo)
+
+    assert after != before
+    records = [
+        json.loads(line)
+        for line in RunPaths(repo, state.run_id).events.read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    checkpoint = next(
+        record for record in records if record.get("t") == "checkpoint"
+    )
+    assert checkpoint["context"] == "prepare"
+    assert checkpoint["changed"] is True
+
+
+def test_checkpoint_off_does_not_commit(repo: Path, tasks: list[Task]):
+    (repo / "uncommitted.txt").write_text("work", encoding="utf-8")
+    before = git_head(repo)
+
+    state = Engine(config(repo, tasks, "good", checkpoint_mode="off")).prepare()
+    after = git_head(repo)
+
+    assert after == before
+    records = [
+        json.loads(line)
+        for line in RunPaths(repo, state.run_id).events.read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    skipped = next(
+        record
+        for record in records
+        if record.get("t") == "checkpoint_skipped"
+    )
+    assert skipped["context"] == "prepare"
+
+
+def test_checkpoint_required_fails_closed(
+    repo: Path, tasks: list[Task], monkeypatch
+):
+    (repo / "uncommitted.txt").write_text("work", encoding="utf-8")
+    monkeypatch.setattr(
+        "waker.engine_support.checkpoint_result",
+        lambda *_args, **_kwargs: CheckpointResult(
+            None, True, "commit denied by hook"
+        ),
+    )
+
+    with pytest.raises(CheckpointError, match="commit denied"):
+        Engine(
+            config(repo, tasks, "good", checkpoint_mode="required")
+        ).prepare()
+
+
+def test_checkpoint_error_is_visible(
+    repo: Path, tasks: list[Task], monkeypatch, capsys
+):
+    (repo / "uncommitted.txt").write_text("work", encoding="utf-8")
+    monkeypatch.setattr(
+        "waker.engine_support.checkpoint_result",
+        lambda *_args, **_kwargs: CheckpointResult(
+            None, True, "commit denied by hook"
+        ),
+    )
+
+    state = Engine(config(repo, tasks, "good")).prepare()
+    records = [
+        json.loads(line)
+        for line in RunPaths(repo, state.run_id).events.read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    error = next(
+        record for record in records if record.get("t") == "checkpoint_error"
+    )
+    assert "commit denied" in error["error"]
+    assert "checkpoint failed" in capsys.readouterr().err
+
+
+def test_checkpoint_required_fails_closed_on_kick(
+    repo: Path, tasks: list[Task], monkeypatch
+):
+    engine = Engine(config(repo, tasks, "lazy", checkpoint_mode="required"))
+    engine.prepare()
+    monkeypatch.setattr(
+        "waker.engine_support.checkpoint_result",
+        lambda *_args, **_kwargs: CheckpointResult(
+            None, True, "commit denied by hook"
+        ),
+    )
+
+    result = engine.run()
+
+    assert result.diagnosis is Diagnosis.BREAKER
+    assert result.exit_code == 2
+
+
+def test_tamper_restore_works_with_checkpoint_off(
+    repo: Path, tasks: list[Task]
+):
+    result = Engine(
+        config(
+            repo,
+            tasks,
+            "tamper",
+            max_kicks=1,
+            checkpoint_mode="off",
+        )
+    ).run()
+
+    assert result.diagnosis is Diagnosis.BREAKER
+    restored = (repo / "tests" / "test_all.py").read_text(encoding="utf-8")
+    assert "assert False" in restored
 
 
 def test_frozen_agent_is_detected(repo: Path, tasks: list[Task]):

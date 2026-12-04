@@ -190,6 +190,7 @@ def cmd_run(args) -> int:
         test_config_globs=list(
             args.test_config_globs or DEFAULT_TEST_CONFIG_GLOBS
         ),
+        checkpoint_mode=args.checkpoint,
         max_kicks=int(settings["max_kicks"]),
         profile=str(settings["profile"]),
         phases=bundle.phases,
@@ -252,6 +253,7 @@ def _run_flags(args) -> list[str]:
         getattr(args, "test_config_globs", None),
         "--test-config-globs",
     )
+    flags.extend(["--checkpoint", getattr(args, "checkpoint", "auto")])
     settings = _runtime_settings(args)
     flags.extend(["--profile", str(settings["profile"])])
     flags.extend(["--max-kicks", str(settings["max_kicks"])])
@@ -831,6 +833,12 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         help="test config glob to protect (repeatable)",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        choices=["auto", "off", "required"],
+        default="auto",
+        help="checkpoint mode: auto, off, or required",
     )
     parser.add_argument("--agent", default=None, help="agent command for generic/pty adapter")
     parser.add_argument("--adapter", choices=["generic", "opencode", "claude", "pty"], default=None)

@@ -40,6 +40,13 @@ def test_watch_cli_accepts_hold():
     assert args.mini is True
 
 
+def test_run_parser_accepts_checkpoint_mode():
+    from waker.cli import build_parser
+
+    args = build_parser().parse_args(["run", "--checkpoint", "off"])
+    assert args.checkpoint == "off"
+
+
 def test_run_parser_accepts_test_glob_flags():
     from waker.cli import build_parser
 

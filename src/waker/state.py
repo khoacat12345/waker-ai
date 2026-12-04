@@ -107,34 +107,76 @@ def ensure_runtime_excluded(repo: str | Path) -> None:
             handle.write("\n# waker runtime\n.waker/\n")
 
 
-def checkpoint(repo: str | Path, message: str) -> str | None:
-    """Commit the working tree. Returns the commit hash, or None if clean."""
+@dataclass(frozen=True)
+class CheckpointResult:
+    commit: str | None
+    changed: bool
+    error: str = ""
+
+
+class CheckpointError(RuntimeError):
+    """A checkpoint could not be created and the run must stop."""
+
+
+def _checkpoint_error(result) -> str:
+    text = ((result.stdout or "") + (result.stderr or "")).strip()
+    return text[:500] or f"git exit {result.returncode}"
+
+
+def checkpoint_result(repo: str | Path, message: str) -> CheckpointResult:
+    """Add and commit the working tree with an explicit result.
+
+    ``checkpoint`` remains the compatibility wrapper returning only the commit
+    hash. The engine uses this function so a failed commit is never silent.
+    """
     root = str(repo)
-    winproc.run(["git", "-C", root, "add", "-A"], capture_output=True, check=False)
-    status = winproc.run(
-        ["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True, check=False
-    )
-    if not status.stdout.strip():
-        return None
-    winproc.run(
-        [
-            "git",
-            "-C",
-            root,
-            "-c",
-            "user.name=waker",
-            "-c",
-            "user.email=waker@local",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return git_head(root)
+    try:
+        added = winproc.run(
+            ["git", "-C", root, "add", "-A"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if added.returncode != 0:
+            return CheckpointResult(None, False, _checkpoint_error(added))
+        status = winproc.run(
+            ["git", "-C", root, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if status.returncode != 0:
+            return CheckpointResult(None, False, _checkpoint_error(status))
+        if not status.stdout.strip():
+            return CheckpointResult(None, False, "")
+        committed = winproc.run(
+            [
+                "git",
+                "-C",
+                root,
+                "-c",
+                "user.name=waker",
+                "-c",
+                "user.email=waker@local",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if committed.returncode != 0:
+            return CheckpointResult(None, True, _checkpoint_error(committed))
+        return CheckpointResult(git_head(root), True, "")
+    except OSError as exc:
+        return CheckpointResult(None, False, str(exc))
+
+
+def checkpoint(repo: str | Path, message: str) -> str | None:
+    """Compatibility wrapper: commit the tree and return the new HEAD."""
+    return checkpoint_result(repo, message).commit
 
 
 @dataclass
