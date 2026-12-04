@@ -18,6 +18,7 @@ class Diagnosis(str, Enum):
 
     ALIVE = "ALIVE"
     VAULT_TAMPER = "VAULT_TAMPER"
+    CONTRACT_TAMPER = "CONTRACT_TAMPER"
     TAMPER = "TAMPER"
     BLOCKED = "BLOCKED"
     FROZEN = "FROZEN"
@@ -42,6 +43,7 @@ TERMINAL: frozenset[Diagnosis] = frozenset(
         Diagnosis.TIMEOUT,
         Diagnosis.SUSPECT_TEST,
         Diagnosis.VAULT_TAMPER,
+        Diagnosis.CONTRACT_TAMPER,
     }
 )
 
@@ -54,6 +56,7 @@ EXIT_CODES: dict[Diagnosis, int] = {
     Diagnosis.VAULT_TAMPER: 5,
     Diagnosis.SLOP: 6,
     Diagnosis.TIMEOUT: 7,
+    Diagnosis.CONTRACT_TAMPER: 8,
 }
 
 
@@ -290,6 +293,7 @@ class Observation:
     has_test: bool = False
     test_signature: str = ""
     tamper: bool = False
+    contract_tamper: bool = False
     claimed_done: bool = False
     blocked_reason: str | None = None
     all_tasks_done: bool = False

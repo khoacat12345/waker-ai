@@ -23,6 +23,9 @@ _SIMPLE_NOTES = {
     Diagnosis.VAULT_TAMPER: (
         "Vault hash changed. Stopping to protect the exam."
     ),
+    Diagnosis.CONTRACT_TAMPER: (
+        "Contract hash changed. Stopping; restart with a frozen contract."
+    ),
     Diagnosis.FALSE_DONE: (
         "You claimed done but the gate is still red. Only claim done when "
         "tests are actually green."

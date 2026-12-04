@@ -73,6 +73,18 @@ def test_markdown_contains_evidence_and_gate():
     assert "chẩn đoán" not in text
 
 
+def test_markdown_shows_contract_tamper():
+    state = make_state(done=0)
+    state.status = "CONTRACT_TAMPER"
+    state.diagnosis = "CONTRACT_TAMPER"
+    ledger = {"tasks": {}, "test": {"exit_code": None}}
+
+    text = render_markdown(state, ledger)
+
+    assert "Final diagnosis: **CONTRACT_TAMPER**" in text
+    assert "status: `CONTRACT_TAMPER`" in text
+
+
 def test_progress_ignores_constraints():
     state = make_state(done=1)
     ledger = {

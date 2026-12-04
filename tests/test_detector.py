@@ -30,6 +30,20 @@ def test_alive_wins_when_agent_is_working():
     assert diagnose(obs(turn_state="running", last_event_age=5)) is Diagnosis.ALIVE
 
 
+def test_contract_tamper_outranks_done_and_thrash():
+    assert (
+        diagnose(
+            obs(
+                contract_tamper=True,
+                all_tasks_done=True,
+                test_exit=0,
+                same_fingerprint_streak=2,
+            )
+        )
+        is Diagnosis.CONTRACT_TAMPER
+    )
+
+
 def test_tamper_outranks_done():
     assert diagnose(obs(tamper=True, all_tasks_done=True, test_exit=0)) is Diagnosis.TAMPER
 

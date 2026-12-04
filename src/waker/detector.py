@@ -18,6 +18,10 @@ def _vault_tamper(obs: Observation) -> bool:
     return obs.vault_tamper
 
 
+def _contract_tamper(obs: Observation) -> bool:
+    return obs.contract_tamper
+
+
 def _tamper(obs: Observation) -> bool:
     return obs.tamper
 
@@ -91,6 +95,7 @@ def _breaker(obs: Observation) -> bool:
 
 _CHECKS: tuple[tuple[Callable[[Observation], bool], Diagnosis], ...] = (
     (_vault_tamper, Diagnosis.VAULT_TAMPER),
+    (_contract_tamper, Diagnosis.CONTRACT_TAMPER),
     (_tamper, Diagnosis.TAMPER),
     (_timeout, Diagnosis.TIMEOUT),
     (_alive, Diagnosis.ALIVE),

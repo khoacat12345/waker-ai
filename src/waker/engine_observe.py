@@ -183,6 +183,7 @@ class EngineObserveMixin:
         hidden,
         slop,
         tamper,
+        contract_tamper,
         integrity_ok,
     ) -> Observation:
         gate_ok = evidence.all_tasks_done(
@@ -230,6 +231,7 @@ class EngineObserveMixin:
             has_test=bool(self.config.test_command),
             test_signature=signature,
             tamper=tamper,
+            contract_tamper=contract_tamper,
             claimed_done=claimed,
             blocked_reason=evidence.parse_blocked(turn.output),
             all_tasks_done=all_done,
@@ -300,9 +302,13 @@ class EngineObserveMixin:
             != state.baseline_test_config_hash
         )
         tamper = test_tamper or config_tamper
-        integrity_ok = True
-        if cfg.contract_path and Path(cfg.contract_path).exists():
-            integrity_ok = file_sha256(cfg.contract_path) == state.contract_hash
+        contract_tamper = bool(
+            cfg.contract_path
+            and state.contract_hash
+            and Path(cfg.contract_path).exists()
+            and file_sha256(cfg.contract_path) != state.contract_hash
+        )
+        integrity_ok = not contract_tamper
         hidden = self._hidden_probe(state)
         slop = self._scan_slop()
         return self._build_observation(
@@ -320,5 +326,6 @@ class EngineObserveMixin:
             hidden,
             slop,
             tamper,
+            contract_tamper,
             integrity_ok,
         )

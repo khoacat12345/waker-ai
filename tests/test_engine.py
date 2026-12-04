@@ -606,6 +606,41 @@ def test_tampered_contract_blocks_the_run(tmp_path: Path):
     assert planner.has_errors(issues)
 
 
+def test_contract_tamper_is_terminal(repo: Path, tasks: list[Task]):
+    from waker.planner import PlanBundle, write_tasks
+
+    contract = repo / "tasks.yaml"
+    write_tasks(contract, PlanBundle(tasks=tasks))
+    engine = Engine(
+        config(repo, tasks, "good", contract_path=str(contract))
+    )
+    state = engine.prepare()
+
+    contract.write_text(
+        contract.read_text(encoding="utf-8") + "\n# changed\n",
+        encoding="utf-8",
+    )
+    result = engine.run()
+
+    assert result.diagnosis is Diagnosis.CONTRACT_TAMPER
+    assert result.exit_code == 8
+    saved = RunState.load(RunPaths(repo, result.run_id).state)
+    assert saved.diagnosis == "CONTRACT_TAMPER"
+    report = RunPaths(repo, result.run_id).report.read_text(encoding="utf-8")
+    assert "CONTRACT_TAMPER" in report
+    assert state.contract_hash
+
+
+def test_prompt_only_run_has_no_contract_tamper(
+    repo: Path, tasks: list[Task]
+):
+    result = Engine(config(repo, tasks, "good")).run()
+
+    assert result.diagnosis is Diagnosis.DONE
+    report = RunPaths(repo, result.run_id).report.read_text(encoding="utf-8")
+    assert "CONTRACT_TAMPER" not in report
+
+
 def test_verify_cache_avoids_rerunning_unchanged_tasks(repo: Path):
     t1 = Task(
         id="T1",
