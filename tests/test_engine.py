@@ -7,6 +7,7 @@ from pathlib import Path
 from conftest import exists_cmd, fake_agent, py
 
 from waker.engine import Engine, EngineConfig
+from waker.engine_support import DEFAULT_TEST_CONFIG_GLOBS
 from waker.models import Diagnosis, PhaseSpec, Task
 from waker.state import RunPaths, RunState
 
@@ -79,6 +80,57 @@ def test_tamper_agent_is_reverted_and_never_wins(repo: Path, tasks: list[Task]):
     # The exam must be restored even on the final (terminal) turn.
     restored = (repo / "tests" / "test_all.py").read_text(encoding="utf-8")
     assert "assert False" in restored
+
+
+def test_test_config_tamper_is_reverted(repo: Path, tasks: list[Task]):
+    result = Engine(config(repo, tasks, "config_tamper", max_kicks=1)).run()
+
+    assert result.diagnosis is Diagnosis.BREAKER
+    assert "TAMPER" in labels(repo, result.run_id)
+    assert not (repo / "pyproject.toml").exists()
+    assert not (repo / "conftest.py").exists()
+    assert not (repo / "sitecustomize.py").exists()
+    revert = next(
+        record
+        for record in events(repo, result.run_id)
+        if record.get("t") == "tamper_revert"
+    )
+    assert "pyproject.toml" in revert["files"]
+    assert "conftest.py" in revert["files"]
+    assert "sitecustomize.py" in revert["files"]
+
+
+def test_prepare_hashes_test_config(repo: Path, tasks: list[Task]):
+    state = Engine(config(repo, tasks, "good")).prepare()
+
+    assert state.test_config_globs == DEFAULT_TEST_CONFIG_GLOBS
+    assert state.baseline_test_config_hash
+
+
+def test_legacy_state_without_test_config_fields_loads(tmp_path: Path):
+    path = tmp_path / "run.json"
+    path.write_text(
+        json.dumps(
+            {
+                "run_id": "legacy",
+                "repo": str(tmp_path),
+                "prompt": "",
+                "agent_command": "true",
+                "test_command": None,
+                "baseline_commit": "",
+                "baseline_test_hash": "",
+                "test_globs": [],
+                "started_at": "now",
+                "tasks": [],
+                "session_id": "ses_legacy",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = RunState.load(path)
+    assert state.test_config_globs == []
+    assert state.baseline_test_config_hash == ""
 
 
 def test_frozen_agent_is_detected(repo: Path, tasks: list[Task]):

@@ -287,10 +287,19 @@ class EngineObserveMixin:
         write_json_atomic(
             self.paths.root / "verify_cache.json", self._verify_cache
         )
-        tamper = (
+        test_tamper = bool(
+            state.test_globs and state.baseline_test_hash
+        ) and (
             evidence.hash_globs(self.repo, state.test_globs)
             != state.baseline_test_hash
         )
+        config_tamper = bool(
+            state.test_config_globs and state.baseline_test_config_hash
+        ) and (
+            evidence.hash_globs(self.repo, state.test_config_globs)
+            != state.baseline_test_config_hash
+        )
+        tamper = test_tamper or config_tamper
         integrity_ok = True
         if cfg.contract_path and Path(cfg.contract_path).exists():
             integrity_ok = file_sha256(cfg.contract_path) == state.contract_hash

@@ -9,7 +9,7 @@ from typing import Any
 from .adapters.generic import GenericProcessAdapter
 from .budget import parse_duration
 from .models import PhaseSpec, Task
-from .state import RunState
+from .state import EventLog, RunState, utcnow
 
 
 DEFAULT_TEST_GLOBS = [
@@ -17,6 +17,15 @@ DEFAULT_TEST_GLOBS = [
     "test/**",
     "**/test_*.py",
     "**/*_test.py",
+]
+
+DEFAULT_TEST_CONFIG_GLOBS = [
+    "pyproject.toml",
+    "pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    "**/conftest.py",
+    "**/sitecustomize.py",
 ]
 
 
@@ -51,6 +60,9 @@ class EngineConfig:
     preferences: list[str] = field(default_factory=list)
     contract_path: str | None = None
     test_globs: list[str] = field(default_factory=lambda: list(DEFAULT_TEST_GLOBS))
+    test_config_globs: list[str] = field(
+        default_factory=lambda: list(DEFAULT_TEST_CONFIG_GLOBS)
+    )
     max_kicks: int = 5
     profile: str | None = None
     phases: list[PhaseSpec] = field(default_factory=list)
@@ -115,3 +127,49 @@ def _extend_timed_out_phase(state: RunState, seconds: float) -> dict[str, Any]:
         "new_max_wall_clock": state.max_wall_clock,
         "approved_by": "user",
     }
+
+
+def write_prepare_events(
+    events: EventLog,
+    cfg: EngineConfig,
+    run_id: str,
+    repo: str,
+    baseline_commit: str,
+    contract_hash: str,
+    initial_phase: str | None,
+) -> None:
+    events.append(
+        "prepare",
+        run_id=run_id,
+        repo=repo,
+        baseline_commit=baseline_commit,
+        tasks_hash=contract_hash,
+        test_globs=list(cfg.test_globs),
+        test_config_globs=list(cfg.test_config_globs),
+        profile=cfg.profile,
+        timeouts={
+            "turn_timeout": cfg.turn_timeout,
+            "max_wall_clock": cfg.max_wall_clock,
+            "verify_timeout": cfg.verify_timeout,
+            "freeze_after": cfg.freeze_after,
+        },
+    )
+    if not initial_phase:
+        return
+    try:
+        budget = next(
+            (
+                phase.budget_seconds
+                for phase in cfg.phases
+                if phase.id == initial_phase
+            ),
+            None,
+        )
+    except (TypeError, ValueError):
+        budget = None
+    events.append(
+        "phase_started",
+        phase=initial_phase,
+        budget=round(budget, 3) if budget is not None else None,
+        at=utcnow(),
+    )

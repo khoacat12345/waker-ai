@@ -190,6 +190,8 @@ class RunState:
     max_cost_usd: float = 0.0
     started_ts: float = field(default_factory=time.time)
     ended_ts: float | None = None
+    test_config_globs: list[str] = field(default_factory=list)
+    baseline_test_config_hash: str = ""
 
     def __post_init__(self) -> None:
         """Normalise phase maps and migrate old run.json files.
@@ -201,6 +203,10 @@ class RunState:
         self.phase_statuses = dict(self.phase_statuses or {})
         self.phase_started_at = dict(self.phase_started_at or {})
         self.phase_completed_at = dict(self.phase_completed_at or {})
+        self.test_config_globs = list(self.test_config_globs or [])
+        self.baseline_test_config_hash = str(
+            self.baseline_test_config_hash or ""
+        )
         if not self.phase_id:
             return
         if self.phase_id not in self.phase_statuses and self.phase_status:

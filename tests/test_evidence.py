@@ -39,6 +39,28 @@ def test_hash_globs_detects_tamper_and_restore(repo: Path):
     assert evidence.hash_globs(repo, ["tests/**"]) == before
 
 
+def test_hash_globs_covers_test_config_files(repo: Path):
+    baseline = git_head(repo)
+    patterns = ["pyproject.toml", "**/conftest.py", "**/sitecustomize.py"]
+    before = evidence.hash_globs(repo, patterns)
+
+    (repo / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\naddopts = \"-k nothing\"\n",
+        encoding="utf-8",
+    )
+    (repo / "conftest.py").write_text(
+        "collect_ignore = [\"tests\"]\n", encoding="utf-8"
+    )
+    (repo / "sitecustomize.py").write_text("VALUE = 1\n", encoding="utf-8")
+    assert evidence.hash_globs(repo, patterns) != before
+
+    restored = evidence.restore_globs(repo, patterns, baseline)
+    assert "pyproject.toml" in restored
+    assert "conftest.py" in restored
+    assert "sitecustomize.py" in restored
+    assert evidence.hash_globs(repo, patterns) == before
+
+
 def test_hash_globs_ignores_pycache(repo: Path):
     before = evidence.hash_globs(repo, ["tests/**"])
     (repo / "tests" / "__pycache__").mkdir(exist_ok=True)

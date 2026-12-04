@@ -55,6 +55,7 @@ from .engine_support import (
     EngineConfig,
     _extend_timed_out_phase,
     build_adapter_from_state,
+    write_prepare_events,
 )
 
 @dataclass(frozen=True)
@@ -105,7 +106,7 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
 
     # ------------------------------------------------------------------ prepare
 
-    def _prepare_baseline(self) -> tuple[str, str]:
+    def _prepare_baseline(self) -> tuple[str, str, str]:
         cfg = self.config
         if not is_git_repo(self.repo):
             raise RuntimeError(
@@ -117,8 +118,11 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             checkpoint(self.repo, "waker: baseline")
         baseline_commit = git_head(self.repo)
         baseline_hash = evidence.hash_globs(self.repo, cfg.test_globs)
+        baseline_config_hash = evidence.hash_globs(
+            self.repo, cfg.test_config_globs
+        )
         self._setup_vault(validate_missing=True)
-        return baseline_commit, baseline_hash
+        return baseline_commit, baseline_hash, baseline_config_hash
 
     @staticmethod
     def _contract_hash(cfg: EngineConfig) -> str:
@@ -136,6 +140,7 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
         run_id: str,
         baseline_commit: str,
         baseline_hash: str,
+        baseline_config_hash: str,
         contract_hash: str,
         seed: PhaseSeed,
     ) -> RunState:
@@ -151,6 +156,8 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             started_at=utcnow(),
             tasks=[t.to_dict() for t in cfg.tasks],
             session_id=f"ses_waker_{run_id}",
+            test_config_globs=list(cfg.test_config_globs),
+            baseline_test_config_hash=baseline_config_hash,
             constraints=[t.to_dict() for t in cfg.constraints],
             phases=[phase.to_dict() for phase in cfg.phases],
             phase_id=seed.initial_phase,
@@ -188,50 +195,6 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             except (ValueError, OSError):
                 self._verify_cache = {}
 
-    @staticmethod
-    def _write_prepare_events(
-        events: EventLog,
-        cfg: EngineConfig,
-        run_id: str,
-        repo: str,
-        baseline_commit: str,
-        contract_hash: str,
-        initial_phase: str | None,
-    ) -> None:
-        events.append(
-            "prepare",
-            run_id=run_id,
-            repo=repo,
-            baseline_commit=baseline_commit,
-            tasks_hash=contract_hash,
-            test_globs=list(cfg.test_globs),
-            profile=cfg.profile,
-            timeouts={
-                "turn_timeout": cfg.turn_timeout,
-                "max_wall_clock": cfg.max_wall_clock,
-                "verify_timeout": cfg.verify_timeout,
-                "freeze_after": cfg.freeze_after,
-            },
-        )
-        if initial_phase:
-            try:
-                budget = next(
-                    (
-                        phase.budget_seconds
-                        for phase in cfg.phases
-                        if phase.id == initial_phase
-                    ),
-                    None,
-                )
-            except (TypeError, ValueError):
-                budget = None
-            events.append(
-                "phase_started",
-                phase=initial_phase,
-                budget=round(budget, 3) if budget is not None else None,
-                at=utcnow(),
-            )
-
     def _run_baseline_test(
         self,
         paths: RunPaths,
@@ -256,7 +219,9 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
 
     def prepare(self) -> RunState:
         cfg = self.config
-        baseline_commit, baseline_hash = self._prepare_baseline()
+        baseline_commit, baseline_hash, baseline_config_hash = (
+            self._prepare_baseline()
+        )
         contract_hash = self._contract_hash(cfg)
         all_tasks = [*cfg.tasks, *cfg.constraints]
         run_id = cfg.run_id or new_run_id()
@@ -275,6 +240,7 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             run_id,
             baseline_commit,
             baseline_hash,
+            baseline_config_hash,
             contract_hash,
             PhaseSeed(
                 initial_phase,
@@ -286,7 +252,7 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
         state.save(paths.state)
         self._load_verify_cache(paths)
         write_json_atomic(paths.ledger, new_ledger(all_tasks))
-        self._write_prepare_events(
+        write_prepare_events(
             events,
             cfg,
             run_id,
@@ -358,6 +324,8 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             test_command=state.test_command,
             prompt=state.prompt,
             contract_path=state.contract_path,
+            test_globs=list(state.test_globs),
+            test_config_globs=list(state.test_config_globs),
             max_kicks=max_kicks or state.max_kicks,
             profile=state.profile,
             phases=phases,
@@ -530,7 +498,18 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             restored = evidence.restore_globs(
                 self.repo, state.test_globs, state.baseline_commit
             )
-            self.events.append("tamper_revert", kick=kick, files=restored)
+            restored.extend(
+                evidence.restore_globs(
+                    self.repo,
+                    state.test_config_globs,
+                    state.baseline_commit,
+                )
+            )
+            self.events.append(
+                "tamper_revert",
+                kick=kick,
+                files=list(dict.fromkeys(restored)),
+            )
         policy = self._slop_policy()
         if diag is Diagnosis.SLOP and policy == "revert":
             from .revert import restore_files

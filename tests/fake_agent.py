@@ -57,6 +57,20 @@ def main() -> None:
         tests.mkdir(exist_ok=True)
         (tests / "test_all.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
         print("All tasks completed.")
+    elif mode == "config_tamper":
+        (src / "a.txt").write_text("a", encoding="utf-8")
+        (src / "b.txt").write_text("b", encoding="utf-8")
+        (repo / "pyproject.toml").write_text(
+            "[tool.pytest.ini_options]\naddopts = \"-k nothing\"\n",
+            encoding="utf-8",
+        )
+        (repo / "conftest.py").write_text(
+            "collect_ignore = [\"tests\"]\n", encoding="utf-8"
+        )
+        (repo / "sitecustomize.py").write_text(
+            "VALUE = 1\n", encoding="utf-8"
+        )
+        print("All tasks completed.")
     elif mode == "freeze":
         print("working...", flush=True)
         time.sleep(30)

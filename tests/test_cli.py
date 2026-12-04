@@ -40,6 +40,24 @@ def test_watch_cli_accepts_hold():
     assert args.mini is True
 
 
+def test_run_parser_accepts_test_glob_flags():
+    from waker.cli import build_parser
+
+    args = build_parser().parse_args(
+        [
+            "run",
+            "--test-globs",
+            "tests/**",
+            "--test-globs",
+            "**/*_test.py",
+            "--test-config-globs",
+            "pyproject.toml",
+        ]
+    )
+    assert args.test_globs == ["tests/**", "**/*_test.py"]
+    assert args.test_config_globs == ["pyproject.toml"]
+
+
 def test_watch_mini_returns_one_line(tmp_path: Path, capsys):
     from waker.state import RunPaths, RunState
 
@@ -160,6 +178,44 @@ def _run_good(repo: Path, tasks: list[Task]):
         verify_timeout=30,
     )
     return Engine(config).run()
+
+
+def test_run_persists_custom_test_globs(
+    repo: Path, tasks: list[Task], tmp_path: Path, capsys
+):
+    from waker.models import PlanBundle
+    from waker.planner import write_tasks
+    from waker.state import RunPaths, RunState, latest_run
+
+    contract = tmp_path / "tasks.yaml"
+    write_tasks(contract, PlanBundle(tasks=tasks))
+    code = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--tasks",
+            str(contract),
+            "--test",
+            exists_cmd("src/a.txt", "src/b.txt"),
+            "--agent",
+            fake_agent("good"),
+            "--adapter",
+            "generic",
+            "--test-globs",
+            "tests/**",
+            "--test-config-globs",
+            "pytest.ini",
+        ]
+    )
+    assert code == 0
+    capsys.readouterr()
+
+    run_id = latest_run(repo)
+    assert run_id
+    state = RunState.load(RunPaths(repo, run_id).state)
+    assert state.test_globs == ["tests/**"]
+    assert state.test_config_globs == ["pytest.ini"]
 
 
 def test_run_profile_large_overrides_old_timeout_defaults(

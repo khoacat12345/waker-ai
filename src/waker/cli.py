@@ -21,6 +21,7 @@ from .adapters.pty import PtyAdapter
 from .daemon import serve, start_detached, stop_run
 from .dashboard import serve_dashboard, write_static
 from .engine import Engine, EngineConfig
+from .engine_support import DEFAULT_TEST_CONFIG_GLOBS, DEFAULT_TEST_GLOBS
 from .gate import AntiSlopConfig, baseline_path, scan_paths, write_baseline
 from .gate.sarif import to_sarif
 from .models import Task
@@ -185,6 +186,10 @@ def cmd_run(args) -> int:
         test_command=args.test,
         prompt=args.prompt or "",
         contract_path=args.tasks,
+        test_globs=list(args.test_globs or DEFAULT_TEST_GLOBS),
+        test_config_globs=list(
+            args.test_config_globs or DEFAULT_TEST_CONFIG_GLOBS
+        ),
         max_kicks=int(settings["max_kicks"]),
         profile=str(settings["profile"]),
         phases=bundle.phases,
@@ -213,6 +218,11 @@ def cmd_run(args) -> int:
     return result.exit_code
 
 
+def _append_glob_flags(flags: list[str], values, flag: str) -> None:
+    for value in values or []:
+        flags.extend([flag, str(value)])
+
+
 def _run_flags(args) -> list[str]:
     flags: list[str] = ["--repo", str(Path(args.repo).resolve())]
     if args.resume:
@@ -234,6 +244,14 @@ def _run_flags(args) -> list[str]:
             flags.extend([flag, str(value)])
     if args.adapter:
         flags.extend(["--adapter", args.adapter])
+    _append_glob_flags(
+        flags, getattr(args, "test_globs", None), "--test-globs"
+    )
+    _append_glob_flags(
+        flags,
+        getattr(args, "test_config_globs", None),
+        "--test-config-globs",
+    )
     settings = _runtime_settings(args)
     flags.extend(["--profile", str(settings["profile"])])
     flags.extend(["--max-kicks", str(settings["max_kicks"])])
@@ -793,6 +811,18 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prompt")
     parser.add_argument("--resume", default=None, help="run id to resume")
     parser.add_argument("--test", default=None)
+    parser.add_argument(
+        "--test-globs",
+        action="append",
+        default=None,
+        help="test source glob to protect (repeatable)",
+    )
+    parser.add_argument(
+        "--test-config-globs",
+        action="append",
+        default=None,
+        help="test config glob to protect (repeatable)",
+    )
     parser.add_argument("--agent", default=None, help="agent command for generic/pty adapter")
     parser.add_argument("--adapter", choices=["generic", "opencode", "claude", "pty"], default=None)
     parser.add_argument("--model", default=None, help="provider/model for OpenCode")
