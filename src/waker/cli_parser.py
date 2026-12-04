@@ -69,10 +69,18 @@ def _add_run(sub, funcs) -> None:
     stop.add_argument("--run")
     stop.set_defaults(func=cmd_stop)
 
-    serve_parser = sub.add_parser("serve", help="HTTP daemon on loopback")
+    serve_parser = sub.add_parser(
+        "serve", help="HTTP control plane (loopback by default)"
+    )
     serve_parser.add_argument("--repo", default=".")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=47821)
+    serve_parser.add_argument(
+        "--token",
+        default=None,
+        help="Bearer token for HTTP control; required outside loopback "
+        "(or set WAKER_DAEMON_TOKEN)",
+    )
     serve_parser.set_defaults(func=cmd_serve)
 
 

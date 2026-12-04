@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from . import winproc
 
+import hmac
+import ipaddress
 import json
 import os
 import subprocess
@@ -44,6 +46,24 @@ def _child_env() -> dict[str, str]:
     env["PYTHONPATH"] = root + (os.pathsep + existing if existing else "")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
+
+
+def is_loopback_host(host: str) -> bool:
+    value = (host or "").strip().strip("[]").lower()
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_token(token: str | None = None) -> str | None:
+    value = token if token is not None else os.environ.get("WAKER_DAEMON_TOKEN")
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
 
 
 def start_detached(repo: str | Path, run_args: list[str], run_id: str | None = None) -> dict[str, Any]:
@@ -195,6 +215,8 @@ def _build_run_args(payload: dict[str, Any]) -> list[str]:
 class _Handler(BaseHTTPRequestHandler):
     server_version = "waker-daemon/0.2"
     default_repo = "."
+    auth_token: str | None = None
+    auth_all = False
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003 - stdlib API
         # Keep the daemon quiet; the run log is the audit trail.
@@ -208,12 +230,46 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _authorized(self) -> bool:
+        if not self.auth_token:
+            return True
+        header = self.headers.get("Authorization", "")
+        scheme, _, value = header.partition(" ")
+        return bool(
+            scheme.lower() == "bearer"
+            and value
+            and hmac.compare_digest(value, self.auth_token)
+        )
+
+    def _unauthorized(self) -> None:
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("WWW-Authenticate", "Bearer")
+        body = json.dumps({"error": "unauthorized"}).encode("utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _require_auth(self, *, health: bool = False) -> bool:
+        if not self.auth_token:
+            return True
+        if health and not self.auth_all:
+            return True
+        if self._authorized():
+            return True
+        self._unauthorized()
+        return False
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib API
         parsed = urlparse(self.path)
         query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
         root = Path(query.get("repo") or self.default_repo).resolve()
         if parsed.path == "/health":
+            if not self._require_auth(health=True):
+                return
             self._json(200, {"ok": True, "version": "0.2"})
+            return
+        if parsed.path in {"/status", "/runs"} and not self._require_auth():
             return
         if parsed.path == "/status":
             self._json(200, _run_status(root, query.get("run")))
@@ -231,6 +287,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib API
         parsed = urlparse(self.path)
+        if parsed.path in {"/start", "/stop"} and not self._require_auth():
+            return
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -258,14 +316,41 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
 
-def make_server(repo: str | Path, host: str = "127.0.0.1", port: int = 47821) -> ThreadingHTTPServer:
-    handler = type("WakerHandler", (_Handler,), {"default_repo": str(Path(repo).resolve())})
+def make_server(
+    repo: str | Path,
+    host: str = "127.0.0.1",
+    port: int = 47821,
+    token: str | None = None,
+) -> ThreadingHTTPServer:
+    auth_token = resolve_token(token)
+    loopback = is_loopback_host(host)
+    if not loopback and not auth_token:
+        raise ValueError(
+            "refusing to bind waker serve outside loopback without "
+            "--token or WAKER_DAEMON_TOKEN"
+        )
+    handler = type(
+        "WakerHandler",
+        (_Handler,),
+        {
+            "default_repo": str(Path(repo).resolve()),
+            "auth_token": auth_token,
+            "auth_all": not loopback,
+        },
+    )
     return ThreadingHTTPServer((host, port), handler)
 
 
-def serve(repo: str | Path, host: str = "127.0.0.1", port: int = 47821) -> None:
-    server = make_server(repo, host, port)
+def serve(
+    repo: str | Path,
+    host: str = "127.0.0.1",
+    port: int = 47821,
+    token: str | None = None,
+) -> None:
+    server = make_server(repo, host, port, token=token)
     print(f"waker daemon listening on http://{host}:{server.server_address[1]}")
+    if server.RequestHandlerClass.auth_token:
+        print("waker daemon auth: bearer token required")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

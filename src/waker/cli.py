@@ -337,7 +337,16 @@ def cmd_stop(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    serve(args.repo, host=args.host, port=args.port)
+    try:
+        serve(
+            args.repo,
+            host=args.host,
+            port=args.port,
+            token=getattr(args, "token", None),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
