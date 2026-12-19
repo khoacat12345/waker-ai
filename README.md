@@ -429,7 +429,8 @@ waker queue       night queue: add/import/prepare/arm/run/status/watch/report/st
 
 ## Night Queue
 
-Plan and run a supervised queue of jobs overnight from chat or CLI:
+Plan and run a supervised queue of jobs overnight from chat or CLI.
+Full operations guide (Vietnamese): [`docs/NIGHT_QUEUE_RUNBOOK.md`](docs/NIGHT_QUEUE_RUNBOOK.md).
 
 ```bash
 waker queue import --file docs/night-queue.yaml --repo .
