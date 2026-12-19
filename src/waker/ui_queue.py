@@ -8,6 +8,7 @@ currently running Waker job rendered with the original deck panels.
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from collections.abc import Mapping
@@ -977,6 +978,89 @@ def mini_queue_line(view: QueueViewModel) -> str:
     if active is not None:
         parts.append(f"job {active.id} {active.status}")
     return " \u00b7 ".join(parts)
+
+
+def _queue_watch_window_pid(marker: Path) -> int:
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            return int(payload.get("pid") or 0)
+    except (OSError, TypeError, ValueError):
+        return 0
+    return 0
+
+
+def _queue_watch_window_command(
+    root: Path, no_fx: bool, hold: bool
+) -> list[str]:
+    command = [
+        "cmd.exe",
+        "/c",
+        "start",
+        "Waker All-Nighter",
+        "/wait",
+        sys.executable,
+        "-m",
+        "waker",
+        "queue",
+        "watch",
+        "--repo",
+        str(root),
+    ]
+    if no_fx:
+        command.append("--no-fx")
+    if hold:
+        command.append("--hold")
+    return command
+
+
+def open_queue_watch_window(
+    repo: str | Path,
+    *,
+    no_fx: bool = False,
+    hold: bool = True,
+) -> str:
+    """Open the single All-Nighter window for a repo queue (Windows only).
+
+    Returns ``"opened"``, ``"already_open"``, or ``"unavailable"``.
+    One window covers the whole queue/night; jobs and sub-phases never open
+    additional windows.
+    """
+
+    if sys.platform != "win32":
+        return "unavailable"
+    root = Path(repo).resolve()
+    paths = queue_store.queue_paths(root)
+    marker = paths.root / "watch.window"
+    if marker.exists():
+        pid = _queue_watch_window_pid(marker)
+        if pid and winproc.pid_alive(pid):
+            return "already_open"
+        try:
+            marker.unlink()
+        except OSError:
+            return "unavailable"
+    try:
+        paths.root.mkdir(parents=True, exist_ok=True)
+        process = winproc.popen_visible(
+            _queue_watch_window_command(root, no_fx, hold),
+            cwd=str(root),
+        )
+    except OSError:
+        return "unavailable"
+    try:
+        marker.write_text(
+            json.dumps(
+                {
+                    "pid": int(getattr(process, "pid", 0) or 0),
+                    "started": time.time(),
+                }
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        return "unavailable"
+    return "opened"
 
 
 def watch_queue(
