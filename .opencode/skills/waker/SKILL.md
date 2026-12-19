@@ -318,7 +318,7 @@ When approved, arm and start detached:
 waker queue arm --all --repo .
 # if the user explicitly agrees to skip needs_input jobs:
 waker queue arm --ready-only --repo .
-waker queue run --detach --repo . --window <HH:MM-HH:MM> --max-total-cost <USD>
+waker queue run --detach --repo . --window <HH:MM-HH:MM> --max-total-cost <USD> --watch-window
 ```
 With `--ready-only`, list the skipped jobs clearly. Reply with the actual
 `queue_id` and PID, plus:
@@ -331,13 +331,38 @@ If the user edits the plan in natural language: edit the queue source ->
 `waker queue prepare --repo .` -> print the new approval table -> ask
 `Chạy qua đêm? (ok / sửa)` again.
 
+### `@waker queue go` (prepared + armed queue)
+
+`@waker queue go` starts a queue that is already prepared and armed; never
+re-plan and never re-ask approval (approval already happened at setup/arm).
+Read the real state first with `waker queue status --repo .`:
+
+- `running`: report that the queue is already running; do not open a second
+  daemon or another window.
+- `paused`/`stopped`/`failed` with armed jobs remaining: run
+  `waker queue resume --detach --repo . --watch-window`.
+- prepared + armed and not started yet: run
+  `waker queue run --detach --repo . --watch-window`.
+- no armed jobs or any `needs_input`: report the state and stop; never
+  auto-arm and never bypass the approval gate.
+
+### One All-Nighter window (`--watch-window`)
+
+`--watch-window` opens **exactly one All-Nighter window for the whole
+queue/night** (`Waker All-Nighter`, running `waker queue watch`) and reuses
+that single window for every job and phase. Never open one per job/sub-phase;
+marker dedupe (`.waker/queue/watch.window`) reuses an already-open window.
+On headless or non-Windows environments, skip the window and print the
+fallback `waker queue watch --repo .` / `waker queue watch --repo . --mini`
+command instead.
+
 ### Other queue commands
 
 - `@waker queue status` and `@waker queue report` are read-only; report real
   state from `waker queue status` / `waker queue report --morning`, never guess.
-- `@waker queue stop|pause|resume|retry <id>` call the matching
-  `waker queue stop|pause|resume|retry <id> --repo .` command and report the
-  real resulting state.
+- `@waker queue stop|pause|resume` call the matching
+  `waker queue stop|pause|resume --repo .` (no id); `@waker queue retry <id>`
+  calls `waker queue retry <id> --repo .`; report the real resulting state.
 - Auto-resume uses detached `waker start --resume <run_id> --detach`; never use
   foreground `waker resume` for auto-resume.
 

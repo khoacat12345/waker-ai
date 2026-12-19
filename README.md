@@ -437,11 +437,16 @@ waker queue import --file docs/night-queue.yaml --repo .
 waker queue prepare --repo .
 waker queue list --repo .
 waker queue arm --all --repo .          # or --ready-only when explicitly approved
-waker queue run --detach --repo . --window 23:00-07:00 --max-total-cost 3.0
+waker queue run --detach --repo . --window 23:00-07:00 --max-total-cost 3.0 --watch-window
 waker queue status --repo .
 waker queue watch --repo .             # live All-Nighter deck (--mini/--no-fx)
 waker queue report --morning --repo .
 ```
+`--watch-window` opens **exactly one All-Nighter window for the whole
+queue/night** and reuses that single window across every job and phase; it
+never opens one per job/phase (marker dedupe in `.waker/queue/watch.window`).
+On headless/non-Windows it skips the window and falls back to the printed
+`waker queue watch` / `--mini` command.
 
 Chat trigger: `@waker queue setup <mục tiêu>` (alias `@waker-queue-setup <mục tiêu>`).
 `@waker queue setup` with no prompt/goal/plan **always asks back first**:
@@ -455,7 +460,10 @@ policy are all clear.
 The same `waker` skill runs a short Grill-Me for cost cap, window, and failure
 policy, requires explicit phases (no auto-wrap, <= 3 tasks/phase, 15-30m
 budget, real scope + verify), prints an approval table, and only arms/runs
-after `ok` / `1` / `chạy`. Other queue commands: `stop`, `pause`, `resume`,
+after `ok` / `1` / `chạy`. `@waker queue go` starts an already
+prepared+armed queue (resume if paused/stopped/failed with armed jobs, run if
+not yet started) after reading the real state; it never re-arms or bypasses
+the approval gate. Other queue commands: `stop`, `pause`, `resume`,
 `retry <id>`.
 
 If you already installed the skill, re-run `waker setup` (or
