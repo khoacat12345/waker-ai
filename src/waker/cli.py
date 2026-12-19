@@ -7,12 +7,19 @@ install-skill
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 
+import yaml
+
 from . import __version__, planner, update
 from . import doctor as doctor_module
+from . import queue as queue_store
+from . import queue_rules
 from .budget import PROFILE_NAMES, parse_duration, resolve_profile
 from .adapters.claude import ClaudeAdapter
 from .adapters.generic import GenericProcessAdapter
@@ -27,13 +34,21 @@ from .gate.sarif import to_sarif
 from .models import Task
 from .skill_install import PROVIDERS, install_skill
 from .state import (
+    REPO_LOCK_TOKEN_ENV,
+    RepoLockError,
     RunPaths,
     RunState,
+    acquire_repo_lock,
+    adopt_repo_lock,
     latest_run,
     new_run_id,
     read_json,
+    release_repo_lock,
+    repo_lock_info,
     run_is_active,
     run_lock_pid,
+    utcnow,
+    write_json_atomic,
 )
 from .cli_parser import build_parser
 from .ui import load_latest, phase_snapshot, render_markdown, watch as watch_run
@@ -159,7 +174,11 @@ def cmd_run(args) -> int:
             args.repo, args.resume, adapter=adapter, max_kicks=args.max_kicks
         )
         engine.config.slop_baseline = args.slop_baseline
-        result = engine.run()
+        try:
+            result = engine.run()
+        except RepoLockError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         print(render_markdown(RunState.load(paths.state), read_json(paths.ledger)))
         print(f"\nreport: {result.report_path}")
         print(f"result: {result.diagnosis.value} (exit {result.exit_code})")
@@ -211,7 +230,11 @@ def cmd_run(args) -> int:
         run_id=args.run_id,
         slop_baseline=args.slop_baseline,
     )
-    result = Engine(config, _build_adapter(args)).run()
+    try:
+        result = Engine(config, _build_adapter(args)).run()
+    except RepoLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     paths = RunPaths(args.repo, result.run_id)
     print(render_markdown(RunState.load(paths.state), read_json(paths.ledger)))
     print(f"\nreport: {result.report_path}")
@@ -295,7 +318,11 @@ def cmd_resume(args) -> int:
     except (FileNotFoundError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    result = engine.run()
+    try:
+        result = engine.run()
+    except RepoLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     paths = RunPaths(args.repo, result.run_id)
     print(render_markdown(RunState.load(paths.state), read_json(paths.ledger)))
     print(f"\nreport: {result.report_path}")
@@ -325,7 +352,39 @@ def cmd_start(args) -> int:
             file=sys.stderr,
         )
         return 2
-    record = start_detached(args.repo, _run_flags(args), run_id)
+    try:
+        lock_token, _lock_record = acquire_repo_lock(
+            args.repo,
+            kind="manual",
+            owner_id=run_id,
+            run_id=run_id,
+        )
+    except RepoLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        record = start_detached(
+            args.repo,
+            _run_flags(args),
+            run_id,
+            env_extra={REPO_LOCK_TOKEN_ENV: lock_token},
+        )
+    except Exception as exc:
+        release_repo_lock(args.repo, lock_token)
+        print(f"error: failed to start detached run: {exc}", file=sys.stderr)
+        return 1
+    try:
+        child_pid = int(record.get("pid") or 0)
+        adopt_repo_lock(args.repo, lock_token, pid=child_pid)
+    except (RepoLockError, ValueError, TypeError) as exc:
+        if repo_lock_info(args.repo) is not None:
+            stop_run(args.repo, run_id)
+            release_repo_lock(args.repo, lock_token)
+            print(
+                f"error: failed to adopt repo lock for detached run: {exc}",
+                file=sys.stderr,
+            )
+            return 1
     print(json.dumps(record, ensure_ascii=False, indent=2))
     print(f"\nRunning in the background. Track: waker status --repo {args.repo} --run {run_id}")
     print(f"Live view: waker watch --repo {args.repo}")
@@ -873,6 +932,1254 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-job", action="store_true")
     parser.add_argument("--run-id")
     parser.add_argument("--no-lint", action="store_true")
+
+
+# ---------------------------------------------------------------------------
+# Night Queue CLI (M2b: add / import / prepare / list / show)
+# ---------------------------------------------------------------------------
+
+
+def _queue_input_error(message: str) -> int:
+    print(f"error: {message}", file=sys.stderr)
+    return 2
+
+
+def _queue_next_job_id(spec: queue_store.QueueSpec) -> str:
+    existing = {job.id for job in spec.jobs}
+    number = 1
+    while f"job-{number}" in existing:
+        number += 1
+    return f"job-{number}"
+
+
+def _queue_state_job(
+    job: queue_store.QueueJobSpec, order: int
+) -> queue_store.QueueJobState:
+    return queue_store.QueueJobState(
+        status="draft",
+        title=job.title,
+        order=order,
+        depends_on=list(job.depends_on),
+    )
+
+
+def _queue_sync_state(
+    repo: Path,
+    spec: queue_store.QueueSpec,
+    state: queue_store.QueueState | None,
+    *,
+    replace: bool = False,
+) -> queue_store.QueueState:
+    if state is None or replace:
+        fresh = queue_store.new_queue_state(repo, spec)
+        if state is not None:
+            fresh.queue_id = state.queue_id or fresh.queue_id
+            fresh.created_at = state.created_at or fresh.created_at
+        return fresh
+    jobs: dict[str, queue_store.QueueJobState] = {}
+    for index, job in enumerate(spec.jobs, 1):
+        previous = state.jobs.get(job.id)
+        if previous is not None:
+            previous.title = job.title
+            previous.order = index
+            previous.depends_on = list(job.depends_on)
+            jobs[job.id] = previous
+        else:
+            jobs[job.id] = _queue_state_job(job, index)
+    state.jobs = jobs
+    return state
+
+
+def _queue_relative_contract(repo: Path, contract: Path) -> str:
+    try:
+        return contract.relative_to(repo).as_posix()
+    except ValueError:
+        return str(contract)
+
+
+def _queue_issue_text(issue) -> str:
+    task_id = getattr(issue, "task_id", None)
+    prefix = f"[{task_id}] " if task_id else ""
+    return f"{prefix}{getattr(issue, 'message', str(issue))}"
+
+
+def _queue_lint_payload(issues) -> dict:
+    errors = [
+        _queue_issue_text(issue)
+        for issue in issues
+        if getattr(issue, "level", None) in {"error", "blocking"}
+    ]
+    warnings = [
+        _queue_issue_text(issue)
+        for issue in issues
+        if getattr(issue, "level", None) == "warning"
+    ]
+    serialized = []
+    for issue in issues:
+        if hasattr(issue, "to_dict"):
+            serialized.append(issue.to_dict())
+        else:
+            serialized.append(
+                {
+                    "level": getattr(issue, "level", "error"),
+                    "task_id": getattr(issue, "task_id", None),
+                    "message": getattr(issue, "message", str(issue)),
+                }
+            )
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "issues": serialized,
+    }
+
+
+def _queue_apply_job_metadata(
+    bundle: planner.PlanBundle,
+    job: queue_store.QueueJobSpec,
+) -> None:
+    if not job.scope and not job.verify:
+        return
+    for task in bundle.tasks:
+        if job.scope and not task.scope:
+            task.scope = list(job.scope)
+        if job.verify and not task.verify:
+            task.verify = job.verify
+
+
+def _queue_generate_opencode_contract(
+    prompt: str,
+    repo: Path,
+    *,
+    model: str | None = None,
+) -> planner.PlanBundle:
+    from . import llm_plan
+
+    return llm_plan.generate_contract(
+        prompt,
+        repo,
+        model=model,
+        night_mode=True,
+    )
+
+
+def _queue_prepare_job(
+    repo: Path,
+    job: queue_store.QueueJobSpec,
+    settings: queue_store.QueueSettings,
+    rules: queue_rules.NightRules,
+    state: queue_store.QueueState,
+) -> tuple[bool, str]:
+    paths = queue_store.queue_paths(repo)
+    job_dir = paths.job_dir(job.id)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    contract_file = paths.job_contract_file(job.id)
+    lint_file = paths.job_lint_file(job.id)
+    spec_file = paths.job_spec_file(job.id)
+    contract_rel = _queue_relative_contract(repo, contract_file)
+    profile_name = job.profile or settings.default_profile
+
+    job_state = state.jobs.get(job.id)
+    if job_state is None:
+        job_state = _queue_state_job(job, len(state.jobs) + 1)
+        state.jobs[job.id] = job_state
+    job_state.title = job.title
+    job_state.depends_on = list(job.depends_on)
+
+    snapshot_written = False
+    try:
+        if job.tasks_file:
+            source = repo / job.tasks_file
+            bundle = planner.load_contract(source)
+            snapshot_bytes = source.read_bytes()
+        elif job.via == "rules":
+            bundle = planner.parse_prompt(job.prompt or "")
+            _queue_apply_job_metadata(bundle, job)
+            bundle = planner.apply_phase_mode(bundle, job.phases, profile_name)
+            if not bundle.all_tasks():
+                raise ValueError("planner produced zero tasks")
+            snapshot_bytes = planner.render_yaml(bundle).encode("utf-8")
+        else:
+            bundle = _queue_generate_opencode_contract(
+                job.prompt or "",
+                repo,
+                model=job.model or settings.model,
+            )
+            if not bundle.all_tasks():
+                raise ValueError("planner produced zero tasks")
+            snapshot_bytes = planner.render_yaml(bundle).encode("utf-8")
+
+        contract_file.write_bytes(snapshot_bytes)
+        snapshot_written = True
+        contract_hash = queue_store.contract_hash(contract_file)
+
+        issues = planner.lint_contract(bundle, repo=repo)
+        issues.extend(
+            queue_rules.validate_night_contract(
+                bundle,
+                rules,
+                profile=profile_name,
+                has_vault=False,
+            )
+        )
+        lint_payload = _queue_lint_payload(issues)
+        write_json_atomic(lint_file, lint_payload)
+
+        job_state.phase_count = len(bundle.phases)
+        job_state.task_count = len(bundle.all_tasks())
+        job_state.lint_errors = list(lint_payload["errors"])
+        job_state.contract_path = contract_rel
+
+        if planner.has_errors(issues) or queue_rules.has_blocking_issues(issues):
+            job_state.status = "needs_input"
+            job_state.contract_hash = None
+            job_state.error = None
+            message = "; ".join(lint_payload["errors"]) or "contract failed lint"
+            return False, message
+
+        job_state.status = "ready"
+        job_state.contract_hash = contract_hash
+        job_state.error = None
+        write_json_atomic(spec_file, job.to_dict())
+        return True, "ready"
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+        message = str(exc)
+        job_state.status = "needs_input"
+        job_state.error = message
+        job_state.contract_hash = None
+        job_state.lint_errors = []
+        if snapshot_written:
+            job_state.contract_path = contract_rel
+        else:
+            job_state.contract_path = None
+            try:
+                if contract_file.exists():
+                    contract_file.unlink()
+            except OSError:
+                pass
+        try:
+            write_json_atomic(
+                lint_file,
+                {
+                    "ok": False,
+                    "errors": [message],
+                    "warnings": [],
+                    "issues": [
+                        {
+                            "level": "error",
+                            "task_id": None,
+                            "message": message,
+                        }
+                    ],
+                },
+            )
+        except OSError:
+            pass
+        return False, message
+
+
+def cmd_queue_add(args) -> int:
+    repo = Path(args.repo).resolve()
+    if bool(args.prompt) == bool(args.tasks):
+        return _queue_input_error("specify exactly one of --prompt or --tasks")
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+        job_id = args.id or _queue_next_job_id(spec)
+        job_data: dict[str, object] = {"id": job_id}
+        if args.title is not None:
+            job_data["title"] = args.title
+        if args.prompt is not None:
+            job_data["prompt"] = args.prompt
+        if args.tasks is not None:
+            job_data["tasks_file"] = args.tasks
+        if args.scope:
+            job_data["scope"] = args.scope
+        if args.verify is not None:
+            job_data["verify"] = args.verify
+        if args.via is not None:
+            job_data["via"] = args.via
+        if args.phases is not None:
+            job_data["phases"] = args.phases
+        if args.profile is not None:
+            job_data["profile"] = args.profile
+        if args.adapter is not None:
+            job_data["adapter"] = args.adapter
+        if args.model is not None:
+            job_data["model"] = args.model
+        if args.test is not None:
+            job_data["test"] = args.test
+        if args.max_cost is not None:
+            job_data["max_cost_usd"] = args.max_cost
+        if args.max_kicks is not None:
+            job_data["max_kicks"] = args.max_kicks
+        if args.depends_on:
+            job_data["depends_on"] = args.depends_on
+        if args.on_failure is not None:
+            job_data["on_failure"] = args.on_failure
+
+        job = queue_store.QueueJobSpec.from_dict(job_data, repo=repo)
+        combined = queue_store.QueueSpec.from_dict(
+            {
+                "version": 1,
+                "settings": spec.settings.to_dict(),
+                "jobs": [*[item.to_dict() for item in spec.jobs], job.to_dict()],
+            },
+            repo=repo,
+        )
+        state = _queue_sync_state(repo, combined, state)
+        queue_store.save_queue_spec(repo, combined)
+        state.updated_at = utcnow()
+        queue_store.save_queue_state(repo, state)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    print(f"added job {job.id}")
+    return 0
+
+
+def cmd_queue_import(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        file_path = Path(args.file)
+        if not file_path.is_absolute() and not file_path.exists():
+            candidate = repo / file_path
+            if candidate.exists():
+                file_path = candidate
+        text = file_path.read_text(encoding="utf-8-sig")
+        raw = yaml.safe_load(text)
+        if not isinstance(raw, dict):
+            raise ValueError(f"import file {file_path} must be a mapping")
+        imported = queue_store.QueueSpec.from_dict(raw, repo=repo)
+        existing = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+        has_settings = "settings" in raw
+        if args.replace:
+            new_jobs = list(imported.jobs)
+            new_settings = (
+                imported.settings if has_settings else existing.settings
+            )
+        else:
+            new_jobs = [*existing.jobs, *imported.jobs]
+            new_settings = (
+                imported.settings if has_settings else existing.settings
+            )
+        combined = queue_store.QueueSpec.from_dict(
+            {
+                "version": 1,
+                "settings": new_settings.to_dict(),
+                "jobs": [job.to_dict() for job in new_jobs],
+            },
+            repo=repo,
+        )
+        state = _queue_sync_state(
+            repo, combined, state, replace=args.replace
+        )
+        queue_store.save_queue_spec(repo, combined)
+        state.updated_at = utcnow()
+        queue_store.save_queue_state(repo, state)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        return _queue_input_error(str(exc))
+    print(
+        f"imported {len(imported.jobs)} job(s); "
+        f"queue has {len(combined.jobs)} job(s)"
+    )
+    return 0
+
+
+def cmd_queue_prepare(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+        rules = queue_rules.load_night_rules(repo)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+
+    if args.job:
+        job = next((item for item in spec.jobs if item.id == args.job), None)
+        if job is None:
+            return _queue_input_error(f"unknown job id: {args.job}")
+        selected = [job]
+    else:
+        selected = list(spec.jobs)
+
+    if not selected:
+        print("no queue jobs to prepare")
+        return 0
+
+    try:
+        state = _queue_sync_state(repo, spec, state)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+
+    failures = 0
+    for job in selected:
+        ok, message = _queue_prepare_job(
+            repo, job, spec.settings, rules, state
+        )
+        job_state = state.jobs[job.id]
+        try:
+            queue_store.append_event(
+                repo,
+                {
+                    "ts": utcnow(),
+                    "event": "job.prepared" if ok else "job.needs_input",
+                    "job_id": job.id,
+                    "status": job_state.status,
+                    "message": message,
+                },
+            )
+        except OSError:
+            pass
+        if ok:
+            print(f"{job.id}: {job_state.status}")
+        else:
+            print(
+                f"{job.id}: {job_state.status} — {message}",
+                file=sys.stderr,
+            )
+            failures += 1
+
+    state.updated_at = utcnow()
+    try:
+        queue_store.save_queue_state(repo, state)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    return 0 if failures == 0 else 2
+
+
+def _queue_list_rows(
+    spec: queue_store.QueueSpec,
+    state: queue_store.QueueState | None,
+) -> list[dict]:
+    rows = []
+    for job in spec.jobs:
+        job_state = state.jobs.get(job.id) if state is not None else None
+        status = (
+            "skipped"
+            if not job.enabled
+            else (job_state.status if job_state is not None else "draft")
+        )
+        rows.append(
+            {
+                "id": job.id,
+                "title": job.title,
+                "status": status,
+                "enabled": job.enabled,
+                "phases": job_state.phase_count if job_state else None,
+                "tasks": job_state.task_count if job_state else None,
+                "lint_errors": (
+                    list(job_state.lint_errors) if job_state else []
+                ),
+                "lint_count": (
+                    len(job_state.lint_errors) if job_state else 0
+                ),
+                "depends_on": list(job.depends_on),
+                "attempt": job_state.attempt if job_state else 0,
+                "resume_count": (
+                    job_state.resume_count if job_state else 0
+                ),
+                "armed_by": job_state.armed_by if job_state else None,
+                "approved_at": (
+                    job_state.approved_at if job_state else None
+                ),
+                "spec_hash": job_state.spec_hash if job_state else None,
+                "contract_hash": (
+                    job_state.contract_hash if job_state else None
+                ),
+            }
+        )
+    return rows
+
+
+def cmd_queue_list(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    rows = _queue_list_rows(spec, state)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "version": spec.version,
+                    "queue_id": state.queue_id if state else None,
+                    "status": state.status if state else "idle",
+                    "jobs": rows,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    print(
+        "ID  TITLE  STATUS  PHASES  TASKS  LINT  ATTEMPT  RESUMES  "
+        "ARMED_BY  APPROVED_AT  DEPENDS"
+    )
+    for row in rows:
+        phases = "-" if row["phases"] is None else str(row["phases"])
+        tasks = "-" if row["tasks"] is None else str(row["tasks"])
+        depends = ",".join(row["depends_on"]) or "-"
+        lint = (
+            "ok"
+            if not row["lint_errors"]
+            else f"{len(row['lint_errors'])} error(s)"
+        )
+        armed_by = row["armed_by"] or "-"
+        approved_at = row["approved_at"] or "-"
+        print(
+            f"{row['id']}  {row['title']}  {row['status']}  {phases}  "
+            f"{tasks}  {lint}  {row['attempt']}  {row['resume_count']}  "
+            f"{armed_by}  {approved_at}  {depends}"
+        )
+    return 0
+
+
+def cmd_queue_show(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    job = next((item for item in spec.jobs if item.id == args.id), None)
+    if job is None:
+        return _queue_input_error(f"unknown job id: {args.id}")
+    job_state = state.jobs.get(job.id) if state is not None else None
+    status = (
+        "skipped"
+        if not job.enabled
+        else (job_state.status if job_state is not None else "draft")
+    )
+    paths = queue_store.queue_paths(repo)
+    lint = None
+    lint_file = paths.job_lint_file(job.id)
+    if lint_file.exists():
+        try:
+            lint = json.loads(lint_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return _queue_input_error(f"corrupt lint file {lint_file}: {exc}")
+    contract_rel = _queue_relative_contract(
+        repo, paths.job_contract_file(job.id)
+    )
+    contract_path = (
+        job_state.contract_path
+        if job_state is not None and job_state.contract_path
+        else contract_rel
+    )
+    payload = {
+        "id": job.id,
+        "status": status,
+        "enabled": job.enabled,
+        "title": job.title,
+        "spec": job.to_dict(),
+        "state": job_state.to_dict() if job_state is not None else None,
+        "contract_path": contract_path,
+        "contract_hash": (
+            job_state.contract_hash if job_state is not None else None
+        ),
+        "attempt": job_state.attempt if job_state is not None else 0,
+        "resume_count": (
+            job_state.resume_count if job_state is not None else 0
+        ),
+        "armed_by": job_state.armed_by if job_state is not None else None,
+        "approved_at": (
+            job_state.approved_at if job_state is not None else None
+        ),
+        "spec_hash": job_state.spec_hash if job_state is not None else None,
+        "lint": lint,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Job: {job.id}")
+    print(f"Title: {job.title}")
+    print(f"Status: {status}")
+    print(f"Enabled: {'yes' if job.enabled else 'no'}")
+    print(f"Contract: {contract_path}")
+    if job_state is not None and job_state.contract_hash:
+        print(f"Contract hash: {job_state.contract_hash}")
+    print(f"Attempt: {job_state.attempt if job_state is not None else 0}")
+    print(
+        "Resume count: "
+        f"{job_state.resume_count if job_state is not None else 0}"
+    )
+    print(
+        "Armed by: "
+        f"{(job_state.armed_by if job_state is not None else None) or '-'}"
+    )
+    print(
+        "Approved at: "
+        f"{(job_state.approved_at if job_state is not None else None) or '-'}"
+    )
+    print(f"Depends on: {', '.join(job.depends_on) or '-'}")
+    print("Spec:")
+    print(
+        yaml.safe_dump(
+            job.to_dict(), sort_keys=False, allow_unicode=True
+        ).rstrip()
+    )
+    print("Lint:")
+    if lint is None:
+        print("- not prepared")
+    else:
+        errors = lint.get("errors") or []
+        warnings = lint.get("warnings") or []
+        for item in errors:
+            print(f"- ERROR: {item}")
+        for item in warnings:
+            print(f"- WARN: {item}")
+        if not errors and not warnings:
+            print("- OK")
+    return 0
+
+
+def _queue_operator() -> str:
+    env = os.environ.get("WAKER_OPERATOR", "").strip()
+    if env:
+        return env
+    try:
+        return getpass.getuser()
+    except Exception:
+        return "unknown"
+
+
+def _queue_verify_contract_for_arm(
+    repo: Path,
+    job: queue_store.QueueJobSpec,
+    job_state: queue_store.QueueJobState,
+    rules: queue_rules.NightRules,
+    settings: queue_store.QueueSettings,
+) -> tuple[str | None, str | None]:
+    paths = queue_store.queue_paths(repo)
+    contract_file = paths.job_contract_file(job.id)
+    if not contract_file.exists():
+        return None, f"missing contract snapshot {contract_file}"
+    try:
+        actual_hash = queue_store.contract_hash(contract_file)
+    except OSError as exc:
+        return None, f"cannot hash contract snapshot: {exc}"
+    if not job_state.contract_hash or actual_hash != job_state.contract_hash:
+        return None, "contract hash mismatch — run `waker queue prepare` again"
+    try:
+        bundle = planner.load_contract(contract_file)
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+        return None, f"cannot load contract snapshot: {exc}"
+    try:
+        issues = planner.lint_contract(bundle, repo=repo)
+        issues.extend(
+            queue_rules.validate_night_contract(
+                bundle,
+                rules,
+                profile=job.profile or settings.default_profile,
+                has_vault=False,
+            )
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return None, f"re-lint failed: {exc}"
+    if planner.has_errors(issues) or queue_rules.has_blocking_issues(issues):
+        payload = _queue_lint_payload(issues)
+        message = "; ".join(payload["errors"]) or "contract failed lint"
+        return None, f"re-lint failed: {message}"
+    return actual_hash, None
+
+
+def _queue_apply_arm(
+    repo: Path,
+    selected: list[queue_store.QueueJobSpec],
+    state: queue_store.QueueState,
+    contract_hashes: dict[str, str],
+    operator: str,
+    now: str,
+) -> str:
+    paths = queue_store.queue_paths(repo)
+    spec_hash = queue_store.snapshot_manifest(repo)
+    manifest_rel = _queue_relative_contract(repo, paths.manifest_file)
+    for job in selected:
+        job_state = state.jobs[job.id]
+        job_state.status = "armed"
+        job_state.contract_hash = contract_hashes[job.id]
+        job_state.spec_hash = spec_hash
+        job_state.manifest_path = manifest_rel
+        job_state.armed_by = operator
+        job_state.approved_at = now
+        job_state.error = None
+    state.status = "armed"
+    state.spec_hash = spec_hash
+    state.manifest_path = manifest_rel
+    state.armed_by = operator
+    state.approved_at = now
+    state.updated_at = now
+    queue_store.save_queue_state(repo, state)
+    for job in selected:
+        try:
+            queue_store.append_event(
+                repo,
+                {
+                    "ts": now,
+                    "event": "job.armed",
+                    "job_id": job.id,
+                    "armed_by": operator,
+                    "spec_hash": spec_hash,
+                },
+            )
+        except OSError:
+            pass
+    return spec_hash
+
+
+def cmd_queue_arm(args) -> int:
+    repo = Path(args.repo).resolve()
+    if args.all and args.ids:
+        return _queue_input_error("use either --all or explicit job ids, not both")
+    if args.ready_only and not args.all:
+        return _queue_input_error("--ready-only requires --all")
+    if not args.all and not args.ids:
+        return _queue_input_error("specify --all or at least one job id")
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+        rules = queue_rules.load_night_rules(repo)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+
+    def job_status(job_id: str) -> str:
+        if state is None or job_id not in state.jobs:
+            return "draft"
+        return state.jobs[job_id].status
+
+    selected: list[queue_store.QueueJobSpec] = []
+    blockers: list[str] = []
+    skipped: list[str] = []
+    if args.all:
+        for job in spec.jobs:
+            if not job.enabled:
+                skipped.append(f"{job.id} (skipped/disabled)")
+                continue
+            status = job_status(job.id)
+            if status == "ready":
+                selected.append(job)
+            elif args.ready_only:
+                skipped.append(f"{job.id} ({status})")
+            else:
+                blockers.append(f"{job.id} ({status})")
+        if blockers and not args.ready_only:
+            return _queue_input_error(
+                "cannot arm --all; not ready: " + ", ".join(blockers)
+            )
+    else:
+        by_id = {job.id: job for job in spec.jobs}
+        seen: set[str] = set()
+        for job_id in args.ids:
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+            job = by_id.get(job_id)
+            if job is None:
+                return _queue_input_error(f"unknown job id: {job_id}")
+            if not job.enabled:
+                return _queue_input_error(
+                    f"job {job.id} is disabled/skipped; cannot arm"
+                )
+            status = job_status(job.id)
+            if status != "ready":
+                return _queue_input_error(
+                    f"job {job.id} is not ready (status: {status})"
+                )
+            selected.append(job)
+
+    if state is None:
+        # Explicit ids or --all with ready jobs cannot happen without state,
+        # but keep the message clear if state was removed manually.
+        if selected:
+            return _queue_input_error(
+                "queue state is missing; run `waker queue prepare` first"
+            )
+        for item in skipped:
+            print(f"skipped: {item}")
+        print("no ready jobs to arm")
+        return 0
+
+    if not selected:
+        for item in skipped:
+            print(f"skipped: {item}")
+        print("no ready jobs to arm")
+        return 0
+
+    contract_hashes: dict[str, str] = {}
+    for job in selected:
+        job_state = state.jobs.get(job.id)
+        if job_state is None:
+            return _queue_input_error(
+                f"job {job.id} has no state; run `waker queue prepare` first"
+            )
+        actual_hash, error = _queue_verify_contract_for_arm(
+            repo, job, job_state, rules, spec.settings
+        )
+        if error or actual_hash is None:
+            return _queue_input_error(f"job {job.id}: {error}")
+        contract_hashes[job.id] = actual_hash
+
+    operator = _queue_operator()
+    now = utcnow()
+    try:
+        _queue_apply_arm(
+            repo, selected, state, contract_hashes, operator, now
+        )
+    except (OSError, ValueError) as exc:
+        return _queue_input_error(f"cannot arm queue: {exc}")
+
+    print(
+        f"armed {len(selected)} job(s): "
+        + ", ".join(job.id for job in selected)
+    )
+    for item in skipped:
+        print(f"skipped: {item}")
+    return 0
+
+
+def cmd_queue_unarm(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    job = next((item for item in spec.jobs if item.id == args.id), None)
+    if job is None:
+        return _queue_input_error(f"unknown job id: {args.id}")
+    if state is None or args.id not in state.jobs:
+        return _queue_input_error(
+            f"job {args.id} is not armed (status: draft)"
+        )
+    job_state = state.jobs[args.id]
+    if not job.enabled:
+        return _queue_input_error(
+            f"job {args.id} is skipped, not armed"
+        )
+    if job_state.status != "armed":
+        return _queue_input_error(
+            f"job {args.id} is not armed (status: {job_state.status})"
+        )
+    job_state.status = "ready"
+    job_state.armed_by = None
+    job_state.approved_at = None
+    job_state.spec_hash = None
+    job_state.manifest_path = None
+    if not any(item.status == "armed" for item in state.jobs.values()):
+        if state.status == "armed":
+            state.status = "idle"
+        state.armed_by = None
+        state.approved_at = None
+        state.spec_hash = None
+        state.manifest_path = None
+    now = utcnow()
+    state.updated_at = now
+    try:
+        queue_store.save_queue_state(repo, state)
+        queue_store.append_event(
+            repo,
+            {"ts": now, "event": "job.unarmed", "job_id": args.id},
+        )
+    except (OSError, ValueError) as exc:
+        return _queue_input_error(str(exc))
+    print(f"unarmed job {args.id}")
+    return 0
+
+
+def cmd_queue_remove(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    job = next((item for item in spec.jobs if item.id == args.id), None)
+    if job is None:
+        return _queue_input_error(f"unknown job id: {args.id}")
+    dependents = [
+        other.id
+        for other in spec.jobs
+        if other.id != job.id and job.id in other.depends_on
+    ]
+    if dependents:
+        return _queue_input_error(
+            f"cannot remove job {job.id}: depended on by "
+            + ", ".join(dependents)
+        )
+    job_state = state.jobs.get(job.id) if state is not None else None
+    raw_status = job_state.status if job_state is not None else "draft"
+    if raw_status in {"running", "interrupted", "armed"}:
+        return _queue_input_error(
+            f"cannot remove job {job.id} in status {raw_status}"
+        )
+    status = (
+        "skipped"
+        if not job.enabled
+        else (job_state.status if job_state is not None else "draft")
+    )
+    allowed = {
+        "draft",
+        "needs_input",
+        "ready",
+        "done",
+        "failed",
+        "timeout",
+        "cancelled",
+        "blocked",
+        "skipped",
+    }
+    if status not in allowed:
+        return _queue_input_error(
+            f"cannot remove job {job.id} in status {status}"
+        )
+
+    paths = queue_store.queue_paths(repo)
+    jobs_root = (paths.root / "jobs").resolve()
+    job_dir = paths.job_dir(job.id).resolve()
+    if job_dir.parent != jobs_root:
+        return _queue_input_error(
+            f"refusing to remove unsafe job path {job_dir}"
+        )
+    remaining = [item for item in spec.jobs if item.id != job.id]
+    try:
+        new_spec = queue_store.QueueSpec.from_dict(
+            {
+                "version": 1,
+                "settings": spec.settings.to_dict(),
+                "jobs": [item.to_dict() for item in remaining],
+            },
+            repo=repo,
+        )
+    except ValueError as exc:
+        return _queue_input_error(str(exc))
+    try:
+        if job_dir.exists():
+            shutil.rmtree(job_dir)
+        queue_store.save_queue_spec(repo, new_spec)
+        if state is not None:
+            state.jobs.pop(job.id, None)
+            if state.current_job_id == job.id:
+                state.current_job_id = None
+                state.current_run_id = None
+            state.updated_at = utcnow()
+            queue_store.save_queue_state(repo, state)
+        queue_store.append_event(
+            repo,
+            {
+                "ts": utcnow(),
+                "event": "job.removed",
+                "job_id": job.id,
+            },
+        )
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"removed job {job.id}")
+    return 0
+
+
+def cmd_queue_retry(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        spec = queue_store.load_queue_spec(repo)
+        state = queue_store.load_queue_state(repo, missing_ok=True)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    job = next((item for item in spec.jobs if item.id == args.id), None)
+    if job is None:
+        return _queue_input_error(f"unknown job id: {args.id}")
+    if state is None or args.id not in state.jobs:
+        return _queue_input_error(
+            f"job {args.id} has no runtime state; run prepare first"
+        )
+    job_state = state.jobs[args.id]
+    if job_state.status not in {"failed", "timeout", "interrupted"}:
+        return _queue_input_error(
+            f"cannot retry job {args.id} in status {job_state.status}"
+        )
+
+    paths = queue_store.queue_paths(repo)
+    contract_file = paths.job_contract_file(job.id)
+
+    def needs_prepare(message: str) -> int:
+        job_state.status = "needs_input"
+        job_state.error = message
+        job_state.lint_errors = [message]
+        state.updated_at = utcnow()
+        try:
+            queue_store.save_queue_state(repo, state)
+            queue_store.append_event(
+                repo,
+                {
+                    "ts": state.updated_at,
+                    "event": "job.needs_input",
+                    "job_id": job.id,
+                    "message": message,
+                },
+            )
+        except (OSError, ValueError):
+            pass
+        return _queue_input_error(f"job {job.id}: {message}")
+
+    if not contract_file.exists():
+        return needs_prepare(
+            "missing contract snapshot; run `waker queue prepare` again"
+        )
+    try:
+        actual_hash = queue_store.contract_hash(contract_file)
+    except OSError as exc:
+        return needs_prepare(f"cannot hash contract snapshot: {exc}")
+    if not job_state.contract_hash or actual_hash != job_state.contract_hash:
+        return needs_prepare(
+            "contract hash mismatch; run `waker queue prepare` again"
+        )
+
+    rules = None
+    if args.arm:
+        try:
+            rules = queue_rules.load_night_rules(repo)
+        except (ValueError, OSError) as exc:
+            return _queue_input_error(str(exc))
+        _, error = _queue_verify_contract_for_arm(
+            repo, job, job_state, rules, spec.settings
+        )
+        if error:
+            return needs_prepare(error)
+
+    job_state.attempt += 1
+    job_state.resume_count = 0
+    job_state.error = None
+    job_state.lint_errors = []
+    job_state.run_id = None
+    job_state.run_dir = None
+    job_state.report_path = None
+    job_state.started_at = None
+    job_state.ended_at = None
+    job_state.diagnosis = None
+    job_state.exit_code = None
+
+    now = utcnow()
+    if args.arm:
+        operator = _queue_operator()
+        try:
+            _queue_apply_arm(
+                repo,
+                [job],
+                state,
+                {job.id: actual_hash},
+                operator,
+                now,
+            )
+        except (OSError, ValueError) as exc:
+            return _queue_input_error(f"cannot arm retried job: {exc}")
+    else:
+        job_state.status = "ready"
+        job_state.armed_by = None
+        job_state.approved_at = None
+        job_state.spec_hash = None
+        job_state.manifest_path = None
+        state.updated_at = now
+        try:
+            queue_store.save_queue_state(repo, state)
+        except (OSError, ValueError) as exc:
+            return _queue_input_error(str(exc))
+
+    try:
+        queue_store.append_event(
+            repo,
+            {
+                "ts": now,
+                "event": "job.retried",
+                "job_id": job.id,
+                "attempt": job_state.attempt,
+                "status": job_state.status,
+                "resume_count": job_state.resume_count,
+            },
+        )
+    except OSError:
+        pass
+    print(
+        f"retried job {job.id}: attempt {job_state.attempt}, "
+        f"status {job_state.status}"
+    )
+    if not args.arm:
+        print(f"next: waker queue arm {job.id}")
+    return 0
+
+
+def cmd_queue_run(args) -> int:
+    repo = Path(args.repo).resolve()
+    if args.window is not None:
+        try:
+            queue_store.parse_window(args.window)
+        except ValueError as exc:
+            return _queue_input_error(str(exc))
+    if args.detach:
+        try:
+            state = queue_store.load_queue_state(repo)
+        except (ValueError, OSError) as exc:
+            return _queue_input_error(str(exc))
+        if state is None:
+            return _queue_input_error(
+                "queue state is missing; prepare and arm the queue first"
+            )
+        extra: list[str] = []
+        if args.continue_on_failure:
+            extra.append("--continue-on-failure")
+        if args.poll_interval is not None:
+            extra.extend(["--poll-interval", str(args.poll_interval)])
+        if args.window is not None:
+            extra.extend(["--window", args.window])
+        if getattr(args, "bypass_window", False):
+            extra.append("--now")
+        if args.profile is not None:
+            extra.extend(["--profile", args.profile])
+        if getattr(args, "max_total_cost", None) is not None:
+            extra.extend(["--max-total-cost", str(args.max_total_cost)])
+        try:
+            record = queue_store.start_queue_detached(
+                repo, state.queue_id, extra
+            )
+        except Exception as exc:
+            print(
+                f"error: failed to start queue daemon: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+        return 0
+
+    try:
+        final = queue_store.run_queue(
+            repo,
+            continue_on_failure=(
+                True if args.continue_on_failure else None
+            ),
+            poll_interval=args.poll_interval,
+            window=args.window,
+            bypass_window=bool(getattr(args, "bypass_window", False)),
+            profile=args.profile,
+            max_total_cost_usd=getattr(args, "max_total_cost", None),
+        )
+    except (
+        ValueError,
+        OSError,
+        RepoLockError,
+        queue_store.QueueLockBusy,
+    ) as exc:
+        return _queue_input_error(str(exc))
+    print(f"queue {final.queue_id}: {final.status}")
+    if final.pause_reason:
+        print(f"pause_reason: {final.pause_reason}")
+    if final.status == "completed":
+        return 0
+    if final.status == "paused" and final.pause_reason == "external_run":
+        return 2
+    return 1
+
+
+def cmd_queue_pause(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        outcome, state = queue_store.request_queue_pause(repo)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    print(
+        f"queue {state.queue_id}: "
+        f"{outcome if outcome == 'requested' else state.status}"
+    )
+    if outcome == "requested":
+        print("pause requested: current job will finish first")
+    return 0
+
+
+def cmd_queue_stop(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        state = queue_store.request_queue_stop(
+            repo,
+            now=bool(getattr(args, "now", False)),
+            timeout=float(getattr(args, "timeout", 3.0)),
+        )
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    print(f"queue {state.queue_id}: {state.status}")
+    return 0
+
+
+def cmd_queue_report(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        payload = queue_store.collect_queue_report(repo)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(queue_store.render_queue_report_md(payload), end="")
+    return 0
+
+
+def cmd_queue_watch(args) -> int:
+    from .ui_queue import watch_queue
+
+    repo = Path(args.repo).resolve()
+    try:
+        watch_queue(
+            repo,
+            interval=float(getattr(args, "interval", 1.0)),
+            no_fx=bool(getattr(args, "no_fx", False)),
+            mini=bool(getattr(args, "mini", False)),
+            hold=bool(getattr(args, "hold", False)),
+        )
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    return 0
+
+
+def cmd_queue_status(args) -> int:
+    repo = Path(args.repo).resolve()
+    try:
+        payload = queue_store.collect_queue_status(repo)
+    except (ValueError, OSError) as exc:
+        return _queue_input_error(str(exc))
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Queue: {payload['queue_id'] or '-'} ({payload['status']})")
+    if payload.get("pause_reason"):
+        print(f"Pause reason: {payload['pause_reason']}")
+    print(
+        "Lock alive: "
+        f"{'yes' if payload['lock_alive'] else 'no'} | "
+        f"Daemon alive: {'yes' if payload['daemon_alive'] else 'no'}"
+    )
+    if payload.get("current_job_id"):
+        print(
+            f"Current job: {payload['current_job_id']} "
+            f"(run {payload.get('current_run_id') or '-'})"
+        )
+    current_run = payload.get("current_run")
+    if isinstance(current_run, dict):
+        print(
+            "Current run: "
+            f"{current_run.get('status', '?')} / "
+            f"{current_run.get('diagnosis', '-')} | "
+            f"cost {current_run.get('cost_usd', 0)} | "
+            f"kicks {current_run.get('kicks', 0)}"
+        )
+    print(f"Total cost: ${float(payload.get('total_cost_usd') or 0):.4f}")
+    print("ID  STATUS  ATTEMPT  RESUMES  RUN  ARMED_BY")
+    for job in payload["jobs"]:
+        print(
+            f"{job['id']}  {job['status']}  {job['attempt']}  "
+            f"{job['resume_count']}  {job.get('run_id') or '-'}  "
+            f"{job.get('armed_by') or '-'}"
+        )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -9,10 +9,12 @@ from __future__ import annotations
 from . import winproc
 
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -455,3 +457,195 @@ def release_run_lock(paths: RunPaths) -> None:
         (paths.root / "run.lock").unlink()
     except FileNotFoundError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Repo-level advisory lock (.waker/repo.lock)
+# ---------------------------------------------------------------------------
+
+REPO_LOCK_TOKEN_ENV = "WAKER_REPO_LOCK_TOKEN"
+REPO_LOCK_KINDS = frozenset({"manual", "queue"})
+
+
+class RepoLockError(RuntimeError):
+    """Base error for invalid/conflicting repo-level locks."""
+
+
+class RepoLockBusy(RepoLockError):
+    """Another live manual/queue owner already holds ``.waker/repo.lock``."""
+
+
+def repo_lock_path(repo: str | Path) -> Path:
+    return Path(repo) / ".waker" / "repo.lock"
+
+
+def repo_lock_info(repo: str | Path) -> dict[str, Any] | None:
+    path = repo_lock_path(repo)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    return dict(raw)
+
+
+def _normalize_repo_lock_options(
+    kind: object,
+    owner_id: object,
+    run_id: object,
+    queue_id: object,
+    token: object,
+) -> tuple[str, str, str | None, str | None, str]:
+    if isinstance(kind, Mapping):
+        options = kind
+        kind = options.get("kind", "manual")
+        owner_id = options.get("owner_id", "")
+        run_id = options.get("run_id")
+        queue_id = options.get("queue_id")
+        token = options.get("token")
+    if not isinstance(kind, str) or kind not in REPO_LOCK_KINDS:
+        raise RepoLockError(
+            f"invalid repo lock kind: {kind!r}; expected manual or queue"
+        )
+    if not isinstance(owner_id, str) or not owner_id.strip():
+        raise RepoLockError("repo lock owner_id must be a non-empty string")
+    owner_id = owner_id.strip()
+
+    def optional_id(name: str, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise RepoLockError(
+                f"repo lock {name} must be a non-empty string or null"
+            )
+        return value.strip()
+
+    run_text = optional_id("run_id", run_id)
+    queue_text = optional_id("queue_id", queue_id)
+    if token is None:
+        token_text = secrets.token_hex(16)
+    elif isinstance(token, str) and token.strip():
+        token_text = token.strip()
+    else:
+        raise RepoLockError("repo lock token must be a non-empty string")
+    return kind, owner_id, run_text, queue_text, token_text
+
+
+def acquire_repo_lock(
+    repo: str | Path,
+    kind: object = "manual",
+    owner_id: object = "",
+    *,
+    run_id: object = None,
+    queue_id: object = None,
+    token: object = None,
+) -> tuple[str, dict[str, Any]]:
+    """Acquire ``.waker/repo.lock`` atomically and return (token, record)."""
+
+    kind_text, owner_text, run_text, queue_text, token_text = (
+        _normalize_repo_lock_options(
+            kind, owner_id, run_id, queue_id, token
+        )
+    )
+    path = repo_lock_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "pid": os.getpid(),
+        "kind": kind_text,
+        "owner_id": owner_text,
+        "run_id": run_text,
+        "queue_id": queue_text,
+        "token": token_text,
+        "created_at": utcnow(),
+    }
+    payload = json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8")
+
+    for _ in range(2):
+        try:
+            handle = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o644,
+            )
+        except FileExistsError:
+            existing = repo_lock_info(repo)
+            if existing:
+                pid = existing.get("pid")
+                if (
+                    isinstance(pid, int)
+                    and not isinstance(pid, bool)
+                    and winproc.pid_alive(pid)
+                ):
+                    owner = existing.get("owner_id", "?")
+                    kind_name = existing.get("kind", "?")
+                    queue_name = existing.get("queue_id")
+                    run_name = existing.get("run_id")
+                    extra = ""
+                    if queue_name:
+                        extra += f" queue={queue_name}"
+                    if run_name:
+                        extra += f" run={run_name}"
+                    raise RepoLockBusy(
+                        f"repo is locked by {kind_name} owner={owner} "
+                        f"pid={pid}{extra}"
+                    )
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            continue
+        try:
+            os.write(handle, payload)
+        finally:
+            os.close(handle)
+        return token_text, record
+    raise RepoLockError(f"could not acquire repo lock {path}")
+
+
+def adopt_repo_lock(
+    repo: str | Path,
+    token: str,
+    pid: int | None = None,
+) -> dict[str, Any]:
+    """Verify *token* and rewrite the lock PID to this/current child pid."""
+
+    if not isinstance(token, str) or not token:
+        raise RepoLockError("repo lock token must be a non-empty string")
+    existing = repo_lock_info(repo)
+    if existing is None:
+        raise RepoLockError("repo lock is missing or unreadable")
+    existing_token = existing.get("token")
+    if not isinstance(existing_token, str) or not hmac.compare_digest(
+        existing_token, token
+    ):
+        raise RepoLockError("repo lock token mismatch")
+    new_pid = os.getpid() if pid is None else pid
+    if isinstance(new_pid, bool) or not isinstance(new_pid, int) or new_pid < 1:
+        raise RepoLockError(f"invalid repo lock pid: {new_pid!r}")
+    updated = dict(existing)
+    updated["pid"] = new_pid
+    write_json_atomic(repo_lock_path(repo), updated)
+    return updated
+
+
+def release_repo_lock(repo: str | Path, token: str) -> bool:
+    """Release ``.waker/repo.lock`` only when *token* matches."""
+
+    if not isinstance(token, str) or not token:
+        return False
+    existing = repo_lock_info(repo)
+    if existing is None:
+        return False
+    existing_token = existing.get("token")
+    if not isinstance(existing_token, str) or not hmac.compare_digest(
+        existing_token, token
+    ):
+        return False
+    try:
+        repo_lock_path(repo).unlink()
+    except FileNotFoundError:
+        return False
+    return True

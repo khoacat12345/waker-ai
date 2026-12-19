@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -39,8 +40,11 @@ def _package_root() -> str:
     return str(Path(__file__).resolve().parents[1])
 
 
-def _child_env() -> dict[str, str]:
+def _child_env(env_extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
+    if env_extra:
+        for key, value in env_extra.items():
+            env[str(key)] = str(value)
     root = _package_root()
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = root + (os.pathsep + existing if existing else "")
@@ -66,7 +70,13 @@ def resolve_token(token: str | None = None) -> str | None:
     return value or None
 
 
-def start_detached(repo: str | Path, run_args: list[str], run_id: str | None = None) -> dict[str, Any]:
+def start_detached(
+    repo: str | Path,
+    run_args: list[str],
+    run_id: str | None = None,
+    *,
+    env_extra: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Spawn ``waker run`` in the background and record its pid."""
     root = Path(repo).resolve()
     run_id = run_id or new_run_id()
@@ -80,7 +90,7 @@ def start_detached(repo: str | Path, run_args: list[str], run_id: str | None = N
         "stdin": subprocess.DEVNULL,
         "stdout": None,
         "stderr": subprocess.STDOUT,
-        "env": _child_env(),
+        "env": _child_env(env_extra),
         "close_fds": True,
     }
     if os.name == "nt":
@@ -113,17 +123,21 @@ def stop_run(repo: str | Path, run_id: str | None = None) -> bool:
     if not run_id:
         return False
     record_path = root / ".waker" / "daemon" / f"{run_id}.json"
+    paths = RunPaths(root, run_id)
     pid = 0
     if record_path.exists():
         try:
             pid = int(read_json(record_path).get("pid") or 0)
         except (ValueError, OSError):
             pid = 0
-        if pid:
-            kill_tree(pid)
+    if not pid:
+        lock_pid = run_lock_pid(paths)
+        if lock_pid and winproc.pid_alive(lock_pid):
+            pid = lock_pid
+    if pid:
+        kill_tree(pid)
 
     stopped = bool(pid)
-    paths = RunPaths(root, run_id)
     if paths.state.exists():
         state = RunState.load(paths.state)
         if state.status == "running":

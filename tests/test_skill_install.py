@@ -60,6 +60,80 @@ def test_generic_install_preserves_existing_agents_md(tmp_path: Path):
     assert BEGIN in text
 
 
+def test_skill_templates_include_synced_night_queue_section():
+    repo = Path(__file__).resolve().parents[1]
+    templates = [
+        repo / "src" / "waker" / "skill_templates" / "opencode" / "SKILL.md",
+        repo / "src" / "waker" / "skill_templates" / "claude" / "SKILL.md",
+        repo / "src" / "waker" / "skill_templates" / "gemini" / "SKILL.md",
+        repo / "src" / "waker" / "skill_templates" / "generic" / "AGENTS.md",
+    ]
+    marker = "## Night Queue (`@waker queue ...`)"
+    sections: list[str] = []
+    for template in templates:
+        text = template.read_text(encoding="utf-8")
+        assert marker in text
+        section = text[text.index(marker) :]
+        sections.append(section)
+        assert "@waker queue setup <mục tiêu>" in section
+        assert "@waker-queue-setup <mục tiêu>" in section
+        assert "Plan handoff & zero-arg mode" in section
+        assert "@waker queue setup` (zero-arg, no prompt/goal/plan)" in section
+        assert "without the user crafting a Waker prompt" in section
+        assert "ALWAYS ASK BACK" in section
+        assert "never silently pick" in section
+        assert "Zero-arg never qualifies for the 0-question skip" in section
+        assert "Ask 0 questions ONLY when BOTH are true" in section
+        assert "setup agent's review finds no unresolved doubt" in section
+        assert "If either condition fails, ask back before converting/preparing" in section
+        assert "always ask back first" in section
+        assert "plan-file" in section
+        assert "docs/night-plan.md" in section
+        assert "waker:handoff" in section
+        assert "Next: @waker queue setup docs/night-plan.md" in section
+        assert "guided Grill-Me" in section
+        assert "Never require the user to write a raw Waker prompt" in section
+        assert "single `waker` skill" in section
+        assert "do not create" in section
+        assert "no auto-wrap" in section
+        assert "<= 3 tasks/phase" in section
+        assert "15-30m" in section
+        assert "15–30m" in section
+        assert "`scope` + `verify`" in section
+        assert "Grill-Me" in section
+        assert "max_total_cost_usd" in section
+        assert "max_cost_usd" in section
+        assert "HH:MM-HH:MM" in section
+        assert "profile `overnight`" in section
+        assert "stop_on_failure" in section
+        assert "--continue-on-failure" in section
+        assert "needs_input" in section
+        assert "Chạy qua đêm? (ok / sửa)" in section
+        assert "Only `ok`, `1`, or `chạy` counts as approval" in section
+        assert "docs/night-queue.yaml" in section
+        assert "waker queue import --file docs/night-queue.yaml --repo ." in section
+        assert "waker queue prepare --repo ." in section
+        assert "waker queue arm --all --repo ." in section
+        assert "waker queue arm --ready-only --repo ." in section
+        assert (
+            "waker queue run --detach --repo . --window <HH:MM-HH:MM> "
+            "--max-total-cost <USD>"
+        ) in section
+        assert "waker queue status --repo ." in section
+        assert "waker queue report --morning --repo ." in section
+        assert ".waker/night-rules.yaml" in section
+        assert "unknown/0" in section
+        assert "never use\n  foreground `waker resume`" in section
+        assert "never merge or deploy" in section
+        assert "never edit tests to\n  pass" in section
+        assert "waker setup` or `waker install-skill" in section
+    assert sections[1:] == [sections[0]] * 3
+    # Installed opencode template in the repo must stay synced.
+    synced = repo / ".opencode" / "skills" / "waker" / "SKILL.md"
+    synced_text = synced.read_text(encoding="utf-8")
+    assert synced_text == templates[0].read_text(encoding="utf-8")
+
+
 def test_unknown_provider_raises(tmp_path: Path):
     try:
         install_skill("vim", tmp_path)

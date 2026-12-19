@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -28,11 +29,15 @@ from .models import (
     TurnResult,
 )
 from .state import (
+    REPO_LOCK_TOKEN_ENV,
     CheckpointError,
     EventLog,
+    RepoLockError,
     RunPaths,
     RunState,
+    acquire_repo_lock,
     acquire_run_lock,
+    adopt_repo_lock,
     ensure_runtime_excluded,
     file_sha256,
     git_dirty,
@@ -41,6 +46,7 @@ from .state import (
     new_ledger,
     new_run_id,
     read_json,
+    release_repo_lock,
     release_run_lock,
     set_task,
     sha256_bytes,
@@ -624,51 +630,83 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
             prompt_sha=sha256_bytes(self._next_prompt.encode("utf-8")),
         )
 
-    def run(self) -> RunResult:
-        state = self.state or self.prepare()
-        assert self.paths is not None and self.events is not None
-        started = time.time()
-        self._capture_slop_baseline()
+    def _acquire_run_repo_lock(self, run_id: str) -> str:
+        token_env = os.environ.get(REPO_LOCK_TOKEN_ENV, "").strip()
         try:
-            while True:
-                kick = state.kicks
-                prompt, prompt_path, ctx = self._prepare_turn(state, kick)
-                turn = self._execute_turn(state, kick, prompt, ctx)
-                obs = self._observe(turn)
-                diag = detector.diagnose(obs)
-                abort_slop = self._recover_turn(diag, kick, state)
-                diag, phase_warning, phase_timed_out = self._phase_gate(
-                    diag, obs, abort_slop
+            if token_env:
+                adopt_repo_lock(self.repo, token_env)
+                return token_env
+            token, _record = acquire_repo_lock(
+                self.repo,
+                kind="manual",
+                owner_id=run_id,
+                run_id=run_id,
+            )
+            return token
+        except RepoLockError:
+            if self.paths is not None and self.state is not None:
+                release_run_lock(self.paths)
+            raise
+
+    def run(self) -> RunResult:
+        if self.state is None and not self.config.run_id:
+            self.config.run_id = new_run_id()
+        run_id = (
+            self.state.run_id if self.state is not None else self.config.run_id
+        )
+        assert run_id is not None
+        repo_token = self._acquire_run_repo_lock(run_id)
+        try:
+            state = self.state or self.prepare()
+            assert self.paths is not None and self.events is not None
+            started = time.time()
+            self._capture_slop_baseline()
+            try:
+                while True:
+                    kick = state.kicks
+                    prompt, prompt_path, ctx = self._prepare_turn(state, kick)
+                    turn = self._execute_turn(state, kick, prompt, ctx)
+                    obs = self._observe(turn)
+                    diag = detector.diagnose(obs)
+                    abort_slop = self._recover_turn(diag, kick, state)
+                    diag, phase_warning, phase_timed_out = self._phase_gate(
+                        diag, obs, abort_slop
+                    )
+                    self._record(kick, obs, diag, turn, prompt_path)
+                    if not phase_timed_out:
+                        self._sync_phase()
+                    self._emit_diagnose(kick, obs, diag)
+                    if abort_slop:
+                        self.events.append(
+                            "slop_abort",
+                            kick=kick,
+                            files=sorted(self._slop_paths),
+                        )
+                        return self._finish(state, diag, started)
+                    if diag in TERMINAL:
+                        return self._finish(state, diag, started)
+                    self._advance_kick(state, kick, obs)
+                    self._build_next_prompt(state, diag, obs, phase_warning)
+            except CheckpointError:
+                return self._finish(state, Diagnosis.BREAKER, started)
+            except KeyboardInterrupt:
+                if self.config.checkpoint_mode != "off":
+                    try:
+                        checkpoint_for_engine(
+                            str(self.repo),
+                            self.config.checkpoint_mode,
+                            "waker: aborted",
+                            events=self.events,
+                            context="abort",
+                        )
+                    except CheckpointError:
+                        pass
+                self.events.append("aborted")
+                return self._finish(
+                    state, Diagnosis.BREAKER, started, aborted=True
                 )
-                self._record(kick, obs, diag, turn, prompt_path)
-                if not phase_timed_out:
-                    self._sync_phase()
-                self._emit_diagnose(kick, obs, diag)
-                if abort_slop:
-                    self.events.append(
-                        "slop_abort", kick=kick, files=sorted(self._slop_paths)
-                    )
-                    return self._finish(state, diag, started)
-                if diag in TERMINAL:
-                    return self._finish(state, diag, started)
-                self._advance_kick(state, kick, obs)
-                self._build_next_prompt(state, diag, obs, phase_warning)
-        except CheckpointError:
-            return self._finish(state, Diagnosis.BREAKER, started)
-        except KeyboardInterrupt:
-            if self.config.checkpoint_mode != "off":
-                try:
-                    checkpoint_for_engine(
-                        str(self.repo),
-                        self.config.checkpoint_mode,
-                        "waker: aborted",
-                        events=self.events,
-                        context="abort",
-                    )
-                except CheckpointError:
-                    pass
-            self.events.append("aborted")
-            return self._finish(state, Diagnosis.BREAKER, started, aborted=True)
+        finally:
+            release_repo_lock(self.repo, repo_token)
 
     # ------------------------------------------------------------------ observe
 

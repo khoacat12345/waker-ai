@@ -424,7 +424,42 @@ waker report      print the acceptance report
 waker doctor      environment + adapter tier + injector test
 waker setup       detect CLIs and install the skill (one command)
 waker install-skill  opencode / claude / gemini / generic
+waker queue       night queue: add/import/prepare/arm/run/status/watch/report/stop/pause/resume/retry
 ```
+
+## Night Queue
+
+Plan and run a supervised queue of jobs overnight from chat or CLI:
+
+```bash
+waker queue import --file docs/night-queue.yaml --repo .
+waker queue prepare --repo .
+waker queue list --repo .
+waker queue arm --all --repo .          # or --ready-only when explicitly approved
+waker queue run --detach --repo . --window 23:00-07:00 --max-total-cost 3.0
+waker queue status --repo .
+waker queue watch --repo .             # live All-Nighter deck (--mini/--no-fx)
+waker queue report --morning --repo .
+```
+
+Chat trigger: `@waker queue setup <mục tiêu>` (alias `@waker-queue-setup <mục tiêu>`).
+`@waker queue setup` with no prompt/goal/plan **always asks back first**:
+it shows any chatbox/handoff/candidate plan it found and asks for confirmation
+(`Dùng plan này? (ok / file khác / mô tả mục tiêu mới)`); if none exists it
+runs a guided 3-question flow. Pass a plan file or goal explicitly to avoid the
+selection question. Grill-Me asks 0 questions only when the input is explicit
+(never zero-arg) AND the setup agent's review finds no unresolved doubt:
+plan identity/scope/verify, cost caps, window/phase budgets, and failure
+policy are all clear.
+The same `waker` skill runs a short Grill-Me for cost cap, window, and failure
+policy, requires explicit phases (no auto-wrap, <= 3 tasks/phase, 15-30m
+budget, real scope + verify), prints an approval table, and only arms/runs
+after `ok` / `1` / `chạy`. Other queue commands: `stop`, `pause`, `resume`,
+`retry <id>`.
+
+If you already installed the skill, re-run `waker setup` (or
+`waker install-skill --for opencode|claude|gemini|generic`) to sync the
+updated Night Queue section, then restart the chat CLI.
 
 ## Demo
 
