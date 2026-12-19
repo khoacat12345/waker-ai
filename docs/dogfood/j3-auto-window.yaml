@@ -1,0 +1,39 @@
+profile: overnight
+phases:
+  - id: P1
+    name: Single All-Nighter window
+    budget: 20m
+tasks:
+  - id: T1
+    desc: >-
+      Triển khai tự mở ĐÚNG MỘT cửa sổ All-Nighter cho toàn bộ queue (không mở theo
+      job/phase) và một cửa sổ Cyber-Deck cho một run lẻ. Không sửa test.
+      1) src/waker/ui_queue.py: thêm open_queue_watch_window(repo, *, no_fx=False,
+         hold=True) -> str trả về "opened" / "already_open" / "unavailable". Chỉ chạy
+         trên Windows (sys.platform != "win32" -> "unavailable"). Dùng
+         winproc.popen_visible với lệnh dạng:
+         cmd.exe /c start "Waker All-Nighter" /wait <sys.executable> -m waker queue watch
+           --repo <root> [--no-fx] [--hold]
+         Marker <repo>/.waker/queue/watch.window chứa JSON {"pid": ..., "started": ...};
+         nếu pid trong marker còn sống (winproc.pid_alive) trả "already_open"; pid chết
+         hoặc marker lỗi thì xóa và mở lại; lỗi mở/ghi marker trả "unavailable".
+         Mặc định hold=True để giữ frame cuối.
+      2) src/waker/cli_parser.py + src/waker/cli.py:
+         - queue watch thêm --window; queue run và queue resume thêm --watch-window;
+           start thêm --watch-window.
+         - queue run/resume --detach --watch-window: sau khi start_queue_detached thành
+           công gọi helper một lần; TUYỆT ĐỐI không thêm --watch-window vào extra args
+           truyền cho daemon con; in thông báo khi opened/already_open; unavailable chỉ
+           cảnh báo stderr, không làm fail run.
+         - queue watch --window: gọi helper; opened/already_open in thông báo và return 0;
+           unavailable cảnh báo rồi fallback watch_queue trong terminal hiện tại.
+         - start --watch-window: sau khi adopt repo lock thành công gọi
+           open_watch_window(args.repo, run_id, hold=True); lỗi chỉ cảnh báo, run vẫn tiếp.
+         - Không mở cửa sổ thứ hai theo từng job/sub-phase.
+    phase: P1
+    scope:
+      - src/waker/ui_queue.py
+      - src/waker/cli.py
+      - src/waker/cli_parser.py
+    verify: >-
+      python -m pytest tests/test_ui_queue.py tests/test_ui.py tests/test_queue_cli.py tests/test_skill_install.py -q && python scripts/dogfood_verify.py j3

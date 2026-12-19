@@ -1,0 +1,49 @@
+profile: overnight
+phases:
+  - id: P1
+    name: Queue go and one-window rules
+    budget: 15m
+tasks:
+  - id: T1
+    desc: >-
+      Cập nhật đồng bộ 5 file skill Waker (không sửa code Python, không sửa test):
+      src/waker/skill_templates/opencode/SKILL.md,
+      src/waker/skill_templates/claude/SKILL.md,
+      src/waker/skill_templates/gemini/SKILL.md,
+      src/waker/skill_templates/generic/AGENTS.md,
+      .opencode/skills/waker/SKILL.md (phải giống hệt bản opencode).
+      Thêm vào section Night Queue:
+      1) Trigger @waker queue go cho queue đã prepare+arm sẵn: đọc state thật trước;
+         running thì báo đang chạy, không mở daemon/cửa sổ thứ hai; paused/stopped/failed
+         còn job armed thì chạy waker queue resume --detach --repo . --watch-window;
+         armed chưa start thì waker queue run --detach --repo . --watch-window;
+         không có armed hoặc có needs_input thì báo và dừng, không tự arm, không bỏ
+         approval gate.
+      2) Ghi rõ --watch-window mở đúng MỘT cửa sổ All-Nighter cho toàn bộ queue/night,
+         dùng lại cho mọi job/phase, tuyệt đối "never open one per job/sub-phase",
+         có marker dedupe; headless/non-Windows thì fallback in lệnh watch/--mini.
+      3) Sửa câu lệnh điều khiển cho đúng: @waker queue stop|pause|resume gọi
+         waker queue stop|pause|resume --repo . (không id); @waker queue retry <id>
+         gọi waker queue retry <id> --repo .
+      Giữ nguyên các section/nội dung khác; 4 template phải có Night Queue section
+      giống nhau từng ký tự.
+    phase: P1
+    scope:
+      - src/waker/skill_templates/opencode/SKILL.md
+      - src/waker/skill_templates/claude/SKILL.md
+      - src/waker/skill_templates/gemini/SKILL.md
+      - src/waker/skill_templates/generic/AGENTS.md
+      - .opencode/skills/waker/SKILL.md
+    verify: >-
+      python -m pytest tests/test_skill_install.py -q && python scripts/dogfood_verify.py j2
+
+  - id: T2
+    desc: >-
+      Cập nhật README.md phần Night Queue: thêm mô tả ngắn @waker queue go cho queue
+      đã arm sẵn và quy tắc --watch-window chỉ mở đúng một All-Nighter window cho cả
+      queue/night (không mở theo job/phase).
+    phase: P1
+    scope:
+      - README.md
+    verify: >-
+      python scripts/dogfood_verify.py j2

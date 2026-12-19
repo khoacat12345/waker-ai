@@ -1,0 +1,46 @@
+version: 1
+settings:
+  default_profile: overnight
+  adapter: opencode
+  model: opencode-go/deepseek-v4.1-flash
+  test: python -m pytest tests/test_skill_install.py -q
+  window: "00:00-23:59"
+  max_total_cost_usd: 1.0
+  stop_on_failure: true
+  max_jobs_per_night: 4
+  auto_resume_interrupted: true
+  max_auto_resumes: 2
+jobs:
+  - id: j1-dogfood-runbook
+    title: Dogfood Night Queue runbook and README link
+    tasks_file: docs/dogfood/j1-runbook.yaml
+    max_cost_usd: 0.20
+    max_kicks: 2
+    on_failure: stop
+
+  - id: j2-dogfood-skill-go
+    title: Dogfood queue go and one All-Nighter window rules
+    tasks_file: docs/dogfood/j2-skill-go.yaml
+    max_cost_usd: 0.20
+    max_kicks: 2
+    depends_on:
+      - j1-dogfood-runbook
+    on_failure: stop
+
+  - id: j3-dogfood-auto-window
+    title: Dogfood single All-Nighter window auto-open
+    tasks_file: docs/dogfood/j3-auto-window.yaml
+    max_cost_usd: 0.25
+    max_kicks: 2
+    depends_on:
+      - j2-dogfood-skill-go
+    on_failure: stop
+
+  - id: j4-dogfood-gemini-agent
+    title: Dogfood queue agent_command for Gemini worker
+    tasks_file: docs/dogfood/j4-gemini-agent.yaml
+    max_cost_usd: 0.25
+    max_kicks: 2
+    depends_on:
+      - j3-dogfood-auto-window
+    on_failure: stop

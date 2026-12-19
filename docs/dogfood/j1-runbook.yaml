@@ -1,0 +1,36 @@
+profile: overnight
+phases:
+  - id: P1
+    name: Runbook
+    budget: 15m
+tasks:
+  - id: T1
+    desc: >-
+      Tạo docs/NIGHT_QUEUE_RUNBOOK.md bằng tiếng Việt mô tả vận hành Night Queue:
+      trigger chat @waker queue setup; zero-arg không có prompt luôn ALWAYS ASK BACK
+      và chỉ hỏi lại/đề xuất plan rồi chờ trả lời; plan rõ ràng + agent review không
+      khúc mắc mới được 0 câu hỏi; handoff <!-- waker:handoff -->; approval gate
+      "Chạy qua đêm? (ok / sửa)"; CLI import/prepare/arm (--all hoặc --ready-only),
+      run --detach, status, watch, report --morning; một cửa sổ All-Nighter duy nhất
+      cho cả queue/night (--watch-window, không mở theo job/phase); @waker queue go
+      chỉ cho queue đã prepare+arm sẵn, không tự arm/bỏ approval; pause/stop/resume,
+      retry <id>; chạy tuần tự 1 job/lúc, repo lock, depends_on, mặc định
+      stop_on_failure, on_failure: continue; interrupted auto-resume tối đa 2 lần;
+      log/state .waker/queue/state.json, events.jsonl, report.md,
+      .waker/runs/<run_id>/run.json, report.md, kick-*/prompt.txt.
+      File phải chứa chính xác các chuỗi trong verify command.
+    phase: P1
+    scope:
+      - docs/NIGHT_QUEUE_RUNBOOK.md
+    verify: >-
+      python scripts/dogfood_verify.py j1
+
+  - id: T2
+    desc: >-
+      Cập nhật README.md phần Night Queue để thêm link tới
+      docs/NIGHT_QUEUE_RUNBOOK.md. Không phá nội dung hiện có.
+    phase: P1
+    scope:
+      - README.md
+    verify: >-
+      python -c "from pathlib import Path; t=Path('README.md').read_text(encoding='utf-8'); assert 'docs/NIGHT_QUEUE_RUNBOOK.md' in t; print('readme link ok')"

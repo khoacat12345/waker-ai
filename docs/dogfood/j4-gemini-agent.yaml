@@ -1,0 +1,29 @@
+profile: overnight
+phases:
+  - id: P1
+    name: Gemini agent command worker
+    budget: 20m
+tasks:
+  - id: T1
+    desc: >-
+      Thêm hỗ trợ worker generic (ví dụ Gemini CLI) qua agent_command cho Night Queue.
+      Không sửa test.
+      1) src/waker/queue.py:
+         - QueueSettings: thêm field agent_command: str | None = None; thêm
+           "agent_command" vào QUEUE_SETTINGS_KEYS; to_dict/from_dict roundtrip;
+           validate optional non-empty string (rỗng/khoảng trắng hoặc không phải str -> ValueError).
+         - QueueJobSpec: thêm field agent_command: str | None = None; thêm
+           "agent_command" vào QUEUE_JOB_SPEC_KEYS; to_dict chỉ thêm key nếu có giá trị;
+           from_dict validate optional non-empty string.
+         - _queue_build_run_args: lấy agent_command = job.agent_command or
+           settings.agent_command; nếu có thì append ["--agent", agent_command] vào args.
+         - Khi không set agent_command, hành vi và args hiện tại giữ nguyên 100%.
+      2) README.md: thêm ví dụ ngắn dùng adapter: generic với
+         agent_command: "gemini -p {prompt}" cho queue worker, ghi rõ Gemini CLI là
+         generic/T2 và cost có thể không được đo (0/unknown).
+    phase: P1
+    scope:
+      - src/waker/queue.py
+      - README.md
+    verify: >-
+      python -m pytest tests/test_queue_store.py tests/test_queue_cli.py tests/test_queue_runner.py -q && python scripts/dogfood_verify.py j4
