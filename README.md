@@ -436,17 +436,11 @@ waker queue import --file docs/night-queue.yaml --repo .
 waker queue prepare --repo .
 waker queue list --repo .
 waker queue arm --all --repo .          # or --ready-only when explicitly approved
-waker queue run --detach --repo . --window 23:00-07:00 --max-total-cost 3.0 --watch-window
+waker queue run --detach --repo . --window 23:00-07:00 --max-total-cost 3.0
 waker queue status --repo .
-waker queue watch --repo .             # live All-Nighter deck (--mini/--no-fx/--window)
+waker queue watch --repo .             # live All-Nighter deck (--mini/--no-fx)
 waker queue report --morning --repo .
 ```
-`--watch-window` opens **exactly one All-Nighter window for the whole queue**
-and keeps that single deck across every job/phase; it never opens one window
-per job or sub-phase (marker dedupe per repo; reuse an already-open window).
-On headless/non-Windows it leaves the run alone and falls back to the printed
-`queue watch` command. `waker start --detach ... --watch-window` does the same
-for one legacy single-task run with one Cyber-Deck window.
 
 Chat trigger: `@waker queue setup <mục tiêu>` (alias `@waker-queue-setup <mục tiêu>`).
 `@waker queue setup` with no prompt/goal/plan **always asks back first**:
@@ -460,10 +454,8 @@ policy are all clear.
 The same `waker` skill runs a short Grill-Me for cost cap, window, and failure
 policy, requires explicit phases (no auto-wrap, <= 3 tasks/phase, 15-30m
 budget, real scope + verify), prints an approval table, and only arms/runs
-after `ok` / `1` / `chạy` (with `--watch-window` for one All-Nighter window).
-Other queue commands: `stop`, `pause`, `resume`, `retry <id>`, and
-`@waker queue go` for an already prepared+armed queue (runs/resumes it
-immediately with the same single window; never re-arms or bypasses approval).
+after `ok` / `1` / `chạy`. Other queue commands: `stop`, `pause`, `resume`,
+`retry <id>`.
 
 If you already installed the skill, re-run `waker setup` (or
 `waker install-skill --for opencode|claude|gemini|generic`) to sync the

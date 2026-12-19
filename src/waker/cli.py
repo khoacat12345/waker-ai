@@ -388,17 +388,6 @@ def cmd_start(args) -> int:
     print(json.dumps(record, ensure_ascii=False, indent=2))
     print(f"\nRunning in the background. Track: waker status --repo {args.repo} --run {run_id}")
     print(f"Live view: waker watch --repo {args.repo}")
-    if getattr(args, "watch_window", False):
-        from .ui import open_watch_window
-
-        if open_watch_window(args.repo, run_id, hold=True):
-            print("Waker Cyber-Deck opened in a separate terminal.")
-        else:
-            print(
-                "could not open Cyber-Deck window; run "
-                f"`waker watch --repo {args.repo} --run {run_id} --mini`",
-                file=sys.stderr,
-            )
     return 0
 
 
@@ -2021,21 +2010,6 @@ def cmd_queue_retry(args) -> int:
     return 0
 
 
-def _open_queue_watch_for_cli(
-    repo: Path,
-    *,
-    no_fx: bool = False,
-) -> str:
-    from .ui_queue import open_queue_watch_window
-
-    outcome = open_queue_watch_window(repo, no_fx=no_fx, hold=True)
-    if outcome == "opened":
-        print("Waker All-Nighter opened in a separate terminal.")
-    elif outcome == "already_open":
-        print("Waker All-Nighter window is already open.")
-    return outcome
-
-
 def cmd_queue_run(args) -> int:
     repo = Path(args.repo).resolve()
     if args.window is not None:
@@ -2076,12 +2050,8 @@ def cmd_queue_run(args) -> int:
             )
             return 1
         print(json.dumps(record, ensure_ascii=False, indent=2))
-        if getattr(args, "watch_window", False):
-            _open_queue_watch_for_cli(repo)
         return 0
 
-    if getattr(args, "watch_window", False):
-        _open_queue_watch_for_cli(repo)
     try:
         final = queue_store.run_queue(
             repo,
@@ -2157,24 +2127,6 @@ def cmd_queue_watch(args) -> int:
     from .ui_queue import watch_queue
 
     repo = Path(args.repo).resolve()
-    if getattr(args, "window", False):
-        from .ui_queue import open_queue_watch_window
-
-        outcome = open_queue_watch_window(
-            repo,
-            no_fx=bool(getattr(args, "no_fx", False)),
-            hold=True,
-        )
-        if outcome == "opened":
-            print("Waker All-Nighter opened in a separate terminal.")
-            return 0
-        if outcome == "already_open":
-            print("Waker All-Nighter window is already open.")
-            return 0
-        print(
-            "could not open a separate window; falling back to this terminal.",
-            file=sys.stderr,
-        )
     try:
         watch_queue(
             repo,

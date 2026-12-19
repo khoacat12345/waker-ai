@@ -56,11 +56,6 @@ def _add_run(sub, funcs) -> None:
     start = sub.add_parser("start", help="run the supervisor in the background (detached)")
     _add_run_arguments(start)
     start.add_argument("--detach", action="store_true", help="run detached (default)")
-    start.add_argument(
-        "--watch-window",
-        action="store_true",
-        help="open one Cyber-Deck window in a separate terminal (Windows)",
-    )
     start.set_defaults(func=cmd_start, detach=True)
 
     resume = sub.add_parser("resume", help="resume a timed-out run")
@@ -479,14 +474,6 @@ def _add_queue(sub, funcs) -> None:
         default=None,
         help="override total cost cap for the whole queue (USD)",
     )
-    queue_run.add_argument(
-        "--watch-window",
-        action="store_true",
-        help=(
-            "open the single All-Nighter window for the whole queue "
-            "(Windows; never one per job/phase)"
-        ),
-    )
     queue_run.set_defaults(func=funcs["queue_run"])
 
     queue_resume = queue_sub.add_parser(
@@ -528,14 +515,6 @@ def _add_queue(sub, funcs) -> None:
         type=float,
         default=None,
         help="override total cost cap for the whole queue (USD)",
-    )
-    queue_resume.add_argument(
-        "--watch-window",
-        action="store_true",
-        help=(
-            "open the single All-Nighter window for the whole queue "
-            "(Windows; never one per job/phase)"
-        ),
     )
     queue_resume.set_defaults(func=funcs["queue_run"])
 
@@ -600,14 +579,6 @@ def _add_queue(sub, funcs) -> None:
         help=(
             "wait for Enter after a completed static deck "
             "(TTY only)"
-        ),
-    )
-    queue_watch.add_argument(
-        "--window",
-        action="store_true",
-        help=(
-            "open the single All-Nighter window in a separate terminal "
-            "(Windows)"
         ),
     )
     queue_watch.set_defaults(func=funcs["queue_watch"])

@@ -20,4 +20,3 @@ htmlcov/
 
 # local agent scratch
 .fake_state.json
-.agents/

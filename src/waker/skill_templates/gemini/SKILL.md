@@ -29,8 +29,7 @@ before answering:
 waker start --detach --repo . --tasks .waker/tasks.yaml \
   --test "<test command>" \
   --adapter generic --agent "gemini -p {prompt}" \
-  [--max-kicks 5] [--max-cost 1.0] \
-  --watch-window
+  [--max-kicks 5] [--max-cost 1.0]
 ```
 
 5. Answer immediately, do not go silent. Give the concrete live-view command:
@@ -41,10 +40,6 @@ waker start --detach --repo . --tasks .waker/tasks.yaml \
    ```
 
 ## Live UI
-
-`--watch-window` opens one Cyber-Deck window for this single run only; never
-one per phase/sub-task. On headless/chatbox where no window can open, fall
-back to `--mini` and the printed command.
 
 Always attach to the existing run with the concrete run id. `--window` opens a
 separate Windows terminal and waits for Enter before closing; `--hold` is only
@@ -187,13 +182,8 @@ When approved, arm and start detached:
 waker queue arm --all --repo .
 # if the user explicitly agrees to skip needs_input jobs:
 waker queue arm --ready-only --repo .
-waker queue run --detach --repo . --window <HH:MM-HH:MM> --max-total-cost <USD> --watch-window
+waker queue run --detach --repo . --window <HH:MM-HH:MM> --max-total-cost <USD>
 ```
-`--watch-window` opens **exactly one All-Nighter window for the entire queue**
-and keeps that single deck updated across every job and phase. Never open
-another window per job/sub-phase; if one is already open for this queue, reuse
-it (marker dedupe). On headless/non-Windows, skip the window and print the
-`waker queue watch` / `--mini` command instead.
 With `--ready-only`, list the skipped jobs clearly. Reply with the actual
 `queue_id` and PID, plus:
 ```bash
@@ -207,24 +197,11 @@ If the user edits the plan in natural language: edit the queue source ->
 
 ### Other queue commands
 
-- `@waker queue go` starts an already prepared+armed queue immediately ? no
-  re-planning and no repeated approval (approval already happened at
-  setup/arm). Inspect real state first:
-  - `running` ? report it is already running; do not start another daemon or
-    open another window.
-  - `paused`/`stopped`/`failed` with armed jobs ? run
-    `waker queue resume --detach --repo . --watch-window`.
-  - prepared+armed and not yet started ? run
-    `waker queue run --detach --repo . --watch-window`.
-  - no armed jobs or any `needs_input` ? report and stop; never auto-arm,
-    never bypass approval.
-- `--watch-window` opens exactly one All-Nighter window for the whole queue;
-  reuse/keep it across all jobs and phases; never open one per job/sub-phase.
 - `@waker queue status` and `@waker queue report` are read-only; report real
   state from `waker queue status` / `waker queue report --morning`, never guess.
-- `@waker queue stop|pause|resume` call the matching
-  `waker queue stop|pause|resume --repo .`; `@waker queue retry <id>` calls
-  `waker queue retry <id> --repo .`; report the real resulting state.
+- `@waker queue stop|pause|resume|retry <id>` call the matching
+  `waker queue stop|pause|resume|retry <id> --repo .` command and report the
+  real resulting state.
 - Auto-resume uses detached `waker start --resume <run_id> --detach`; never use
   foreground `waker resume` for auto-resume.
 

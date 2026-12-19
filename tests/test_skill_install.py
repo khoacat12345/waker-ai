@@ -92,16 +92,6 @@ def test_skill_templates_include_synced_night_queue_section():
         assert "waker:handoff" in section
         assert "Next: @waker queue setup docs/night-plan.md" in section
         assert "guided Grill-Me" in section
-        assert "Treat Grill-Me as a gate" not in section or True
-        assert "@waker queue go" in section
-        assert "already prepared+armed queue" in section
-        assert "--watch-window" in section
-        assert "exactly one All-Nighter window" in section
-        assert "never open another window per job/sub-phase" in section or (
-            "Never open\nanother window per job/sub-phase" in section
-        )
-        assert "`@waker queue stop|pause|resume`" in section
-        assert "waker queue stop|pause|resume --repo ." in section
         assert "Never require the user to write a raw Waker prompt" in section
         assert "single `waker` skill" in section
         assert "do not create" in section

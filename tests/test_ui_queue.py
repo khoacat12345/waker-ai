@@ -19,7 +19,6 @@ from waker.ui_queue import (
     QueueViewModel,
     build_night_queue_deck,
     mini_queue_line,
-    open_queue_watch_window,
     watch_queue,
 )
 
@@ -557,112 +556,6 @@ def test_queue_watch_live_loop_updates_and_renders_final(
     text = console.export_text()
     assert "ALL-NIGHTER" in text
     assert "COMPLETED" in text
-
-
-def test_open_queue_watch_window_is_single_and_idempotent(
-    tmp_path: Path, monkeypatch
-):
-    from waker import ui_queue
-
-    calls: list[list[str]] = []
-
-    class FakeProcess:
-        pid = 4242
-
-    monkeypatch.setattr(ui_queue.sys, "platform", "win32")
-    monkeypatch.setattr(
-        ui_queue.winproc,
-        "popen_visible",
-        lambda command, **kwargs: calls.append(command) or FakeProcess(),
-    )
-    monkeypatch.setattr(
-        ui_queue.winproc, "pid_alive", lambda pid: pid == 4242
-    )
-
-    assert open_queue_watch_window(tmp_path) == "opened"
-    assert len(calls) == 1
-    command = calls[0]
-    assert "cmd.exe" in command
-    assert "Waker All-Nighter" in command
-    assert "queue" in command and "watch" in command
-    assert "--repo" in command
-    assert "--hold" in command
-    assert open_queue_watch_window(tmp_path) == "already_open"
-    assert len(calls) == 1
-
-    marker = queue_store.queue_paths(tmp_path).root / "watch.window"
-    marker.write_text('{"pid": 999, "started": 1}', encoding="utf-8")
-    assert open_queue_watch_window(tmp_path, no_fx=True) == "opened"
-    assert len(calls) == 2
-    assert "--no-fx" in calls[1]
-
-    monkeypatch.setattr(ui_queue.sys, "platform", "linux")
-    marker.unlink()
-    assert open_queue_watch_window(tmp_path) == "unavailable"
-
-
-def test_queue_run_detach_watch_window_opens_once(
-    repo: Path, monkeypatch, capsys
-):
-    from waker import cli as waker_cli
-
-    _make_queue_fixture(repo)
-    spawned: list[tuple[str, list[str]]] = []
-    opened: list[tuple[Path, dict]] = []
-
-    def fake_spawn(repo_arg, queue_id, extra_args=None):
-        spawned.append((queue_id, list(extra_args or [])))
-        return {
-            "pid": 4321,
-            "queue_id": queue_id,
-            "log": "log",
-            "argv": [],
-        }
-
-    def fake_open(repo_arg, **kwargs):
-        opened.append((repo_arg, kwargs))
-        return "opened"
-
-    monkeypatch.setattr(
-        queue_store, "start_queue_detached", fake_spawn
-    )
-    monkeypatch.setattr(
-        "waker.ui_queue.open_queue_watch_window", fake_open
-    )
-    code = waker_cli.main(
-        [
-            "queue",
-            "run",
-            "--repo",
-            str(repo),
-            "--detach",
-            "--watch-window",
-        ]
-    )
-    assert code == 0
-    assert len(spawned) == 1
-    assert "--watch-window" not in spawned[0][1]
-    assert opened == [(repo, {"no_fx": False, "hold": True})]
-    out = capsys.readouterr().out
-    assert "Waker All-Nighter opened in a separate terminal." in out
-
-
-def test_watch_window_flags_parse():
-    from waker.cli import build_parser
-
-    parser = build_parser()
-    args = parser.parse_args(["start", "--repo", ".", "--watch-window"])
-    assert args.watch_window is True
-    args = parser.parse_args(
-        ["queue", "run", "--repo", ".", "--detach", "--watch-window"]
-    )
-    assert args.watch_window is True
-    args = parser.parse_args(
-        ["queue", "resume", "--repo", ".", "--detach", "--watch-window"]
-    )
-    assert args.watch_window is True
-    args = parser.parse_args(["queue", "watch", "--repo", ".", "--window"])
-    assert args.window is True
 
 
 def test_queue_watch_cli_flags_and_mini(capsys, tmp_path: Path):
