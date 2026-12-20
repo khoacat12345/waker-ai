@@ -9,9 +9,13 @@ from conftest import exists_cmd, py
 from waker.engine import Engine, EngineConfig
 from waker.gate import (
     AntiSlopConfig,
+    Finding,
+    baseline_key,
+    baseline_keys,
     baseline_path,
     load_baseline,
     scan_paths,
+    suppress_known,
     write_baseline,
 )
 from waker.models import Diagnosis, Task, TurnResult
@@ -41,6 +45,92 @@ def scan(root: Path, *, use_baseline: bool, config: AntiSlopConfig | None = None
         baseline_ref="",
         use_baseline=use_baseline,
     )
+
+
+def test_baseline_suppresses_changed_metric_message_for_same_symbol() -> None:
+    old_metric = Finding(
+        "SLOP003",
+        "error",
+        "src/legacy.py",
+        10,
+        1,
+        "Function `cmd_run` has cyclomatic complexity 17 (limit 15).",
+        symbol="cmd_run",
+    )
+    new_metric = Finding(
+        "SLOP003",
+        "error",
+        "src/legacy.py",
+        80,
+        1,
+        "Function `cmd_run` has cyclomatic complexity 19 (limit 15).",
+        symbol="cmd_run",
+    )
+    other_symbol = Finding(
+        "SLOP003",
+        "error",
+        "src/legacy.py",
+        80,
+        1,
+        "Function `new_fn` has cyclomatic complexity 19 (limit 15).",
+        symbol="new_fn",
+    )
+    known = baseline_keys([old_metric])
+    assert baseline_key(old_metric) == baseline_key(new_metric)
+    assert suppress_known([new_metric], known) == 1
+    assert new_metric.baseline is True
+    assert suppress_known([other_symbol], known) == 0
+    assert other_symbol.baseline is False
+
+    module_old = Finding(
+        "SLOP005",
+        "error",
+        "src/big.py",
+        1,
+        1,
+        "Module has 1051 logical lines (limit 1000).",
+    )
+    module_new = Finding(
+        "SLOP005",
+        "error",
+        "src/big.py",
+        1,
+        1,
+        "Module has 1207 logical lines (limit 1000).",
+    )
+    module_other = Finding(
+        "SLOP005",
+        "error",
+        "src/new_big.py",
+        1,
+        1,
+        "Module has 1001 logical lines (limit 1000).",
+    )
+    module_known = baseline_keys([module_old])
+    assert baseline_key(module_old) == baseline_key(module_new)
+    assert suppress_known([module_new], module_known) == 1
+    assert suppress_known([module_other], module_known) == 0
+
+    # Non-metric rules keep message identity, so a different problem in the
+    # same legacy file is not hidden by the baseline.
+    security_old = Finding(
+        "SLOP002",
+        "error",
+        "src/legacy.py",
+        5,
+        1,
+        'Use of "eval" is forbidden.',
+    )
+    security_new = Finding(
+        "SLOP002",
+        "error",
+        "src/legacy.py",
+        9,
+        1,
+        'Use of "exec" is forbidden.',
+    )
+    security_known = baseline_keys([security_old])
+    assert suppress_known([security_new], security_known) == 0
 
 
 def test_baseline_roundtrip_suppresses_legacy_but_not_new(tmp_path: Path) -> None:

@@ -2,7 +2,7 @@ profile: overnight
 phases:
   - id: P1
     name: Single All-Nighter window
-    budget: 20m
+    budget: 30m
 tasks:
   - id: T1
     desc: >-
@@ -30,6 +30,11 @@ tasks:
          - start --watch-window: sau khi adopt repo lock thành công gọi
            open_watch_window(args.repo, run_id, hold=True); lỗi chỉ cảnh báo, run vẫn tiếp.
          - Không mở cửa sổ thứ hai theo từng job/sub-phase.
+      QUY TẮC BẮT BUỘC: chỉ sửa tối thiểu 3 file trong scope; KHÔNG tạo file mới,
+      KHÔNG tách/refactor module lớn hiện có (không tạo queue_cli.py,
+      queue_cli_control.py, ui_queue_deck.py...), KHÔNG đổi hành vi cũ ngoài
+      tính năng watch-window. Nợ anti-slop cũ đã được baseline suppress; nếu verify
+      báo lỗi cũ trong file legacy thì bỏ qua, chỉ sửa lỗi mới trong phần bạn thêm.
     phase: P1
     scope:
       - src/waker/ui_queue.py

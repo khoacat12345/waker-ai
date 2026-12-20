@@ -31,7 +31,7 @@ jobs:
     title: Dogfood single All-Nighter window auto-open
     tasks_file: docs/dogfood/j3-auto-window.yaml
     max_cost_usd: 0.25
-    max_kicks: 2
+    max_kicks: 10
     depends_on:
       - j2-dogfood-skill-go
     on_failure: stop
@@ -40,7 +40,7 @@ jobs:
     title: Dogfood queue agent_command for Gemini worker
     tasks_file: docs/dogfood/j4-gemini-agent.yaml
     max_cost_usd: 0.25
-    max_kicks: 2
+    max_kicks: 10
     depends_on:
       - j3-dogfood-auto-window
     on_failure: stop

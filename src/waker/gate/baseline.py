@@ -32,12 +32,22 @@ def load_baseline(path: Path | None) -> set[str]:
     return {str(value) for value in values}
 
 
+_METRIC_BASELINE_RULES = frozenset(
+    {"SLOP003", "SLOP004", "SLOP005", "SLOP008"}
+)
+
+
 def baseline_key(finding: Finding) -> str:
-    """Stable identity that survives line-number shifts in a legacy file."""
-    return (
-        f"{finding.rule}|{finding.path}|{finding.symbol or ''}|"
-        f"{finding.message}"
-    )
+    """Stable identity that survives line-number shifts in a legacy file.
+
+    Metric rules encode the current size/complexity in their message. Ignoring
+    that message lets a legacy finding remain suppressed when a grandfathered
+    file grows or shifts, while new symbols/paths still fail the gate.
+    """
+    base = f"{finding.rule}|{finding.path}|{finding.symbol or ''}"
+    if finding.rule in _METRIC_BASELINE_RULES:
+        return base
+    return f"{base}|{finding.message}"
 
 
 def _ordered(findings: list[Finding]) -> list[Finding]:

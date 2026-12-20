@@ -100,7 +100,17 @@ def check_j3() -> None:
         args = parser.parse_args(argv)
         assert getattr(args, attr, False), f"missing flag for {argv}"
 
+    # A legacy finding in a baseline snapshot must not turn into a new
+    # blocker just because the file grew or shifted; new files/symbols still fail.
     from waker import ui_queue
+    for forbidden in (
+        "src/waker/queue_cli.py",
+        "src/waker/queue_cli_control.py",
+        "src/waker/ui_queue_deck.py",
+    ):
+        assert not (ROOT / forbidden).exists(), (
+            f"unscoped refactor file must not be created: {forbidden}"
+        )
 
     opener = getattr(ui_queue, "open_queue_watch_window", None)
     assert callable(opener), "ui_queue.open_queue_watch_window is missing"

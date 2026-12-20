@@ -2,7 +2,7 @@ profile: overnight
 phases:
   - id: P1
     name: Gemini agent command worker
-    budget: 20m
+    budget: 30m
 tasks:
   - id: T1
     desc: >-
@@ -21,6 +21,9 @@ tasks:
       2) README.md: thêm ví dụ ngắn dùng adapter: generic với
          agent_command: "gemini -p {prompt}" cho queue worker, ghi rõ Gemini CLI là
          generic/T2 và cost có thể không được đo (0/unknown).
+      QUY TẮC BẮT BUỘC: chỉ sửa src/waker/queue.py và README.md; KHÔNG tạo file
+      mới, KHÔNG tách/refactor module lớn. Nợ anti-slop cũ đã được baseline
+      suppress; chỉ sửa lỗi mới trong phần bạn thêm.
     phase: P1
     scope:
       - src/waker/queue.py
