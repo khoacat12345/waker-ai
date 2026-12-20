@@ -2,6 +2,32 @@
 
 All notable changes to `waker-ai`.
 
+## v2.4.1 - 2026-12-20
+
+**Documentation patch: complete end-to-end README walkthrough, PyPI metadata refresh.**
+
+### Changed
+
+- **README end-to-end guide** — added a prominent
+  "How to use Waker from start to finish" section with a table of contents:
+  one-time setup, single-run workflow (plan → lint → approve → start → live
+  watch → recover/resume → report/diagnoses), Night Queue workflow (chat setup →
+  Architect rules → approval gate → arm/run → single auto-opening All-Nighter
+  window → during-night controls → morning report and next actions), a
+  copy-paste command cheat sheet, and safety rules for every mode.
+- Rebuilt and published as v2.4.1 so PyPI package metadata carries the updated
+  README. No runtime code changes from v2.4.0.
+
+### Verification
+
+- Docs-only patch on top of tested v2.4.0 code; targeted tests (skill install,
+  CLI, budget) PASSED after the README/version changes.
+- `scripts/dogfood_verify.py j1|j2|j3|j4`: OK (README/runbook/skill tokens).
+- `python -m build`: `waker_ai-2.4.1.tar.gz` + `waker_ai-2.4.1-py3-none-any.whl`.
+- `twine check dist/waker_ai-2.4.1*`: both artifacts PASSED.
+- Clean-venv wheel smoke test: `waker --version` → `waker 2.4.1`,
+  `waker queue watch --mini` exit 0, wheel metadata contains the new walkthrough.
+
 ## v2.4.0 - 2026-12-20
 
 **Night Queue, All-Nighter UI with auto-open, Gemini/generic queue workers,

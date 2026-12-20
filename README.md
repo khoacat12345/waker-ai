@@ -1106,17 +1106,20 @@ script lives in [`docs/demo-45s.md`](docs/demo-45s.md).
 
 Full design and decision log: [`plan.md`](plan.md).
 Night Queue runbook: [`docs/NIGHT_QUEUE_RUNBOOK.md`](docs/NIGHT_QUEUE_RUNBOOK.md).
-Release notes: [`docs/release-v2.4.0.md`](docs/release-v2.4.0.md).
+Release notes: [`docs/release-v2.4.0.md`](docs/release-v2.4.0.md) and
+[`docs/release-v2.4.1.md`](docs/release-v2.4.1.md).
 Phase reports: `.waker/runs/phase1_report.md`, `phase2_report.md`, `phase3_report.md`.
 
 ## Status
 
-**v2.4.0 — Night Queue & All-Nighter UI** — chat-first overnight queue,
-single auto-opening All-Nighter Cyber-Deck window, Gemini/generic queue worker
-support, unified 15-kick profiles with non-accumulating resume, stable legacy
-baseline keys, English-first docs/skills/UI, plus the v2.3.2 integrity
-hardening (test-config protection, daemon auth, explicit checkpoints, and
-contract tamper diagnosis).
+**v2.4.1 — documentation patch** — republishes the complete end-to-end
+"How to use Waker from start to finish" README walkthrough (no runtime code
+changes from v2.4.0). **v2.4.0 — Night Queue & All-Nighter UI** — chat-first
+overnight queue, single auto-opening All-Nighter Cyber-Deck window,
+Gemini/generic queue worker support, unified 15-kick profiles with
+non-accumulating resume, stable legacy baseline keys, English-first
+docs/skills/UI, plus the v2.3.2 integrity hardening (test-config protection,
+daemon auth, explicit checkpoints, and contract tamper diagnosis).
 
 Maturity:
 
@@ -1131,7 +1134,7 @@ Maturity:
 - **Integrity guards** — test-config hashing, daemon bearer auth,
   `--checkpoint auto|off|required`, and `CONTRACT_TAMPER` exit code 8.
 
-PyPI: **v2.4.0 is the current release** of this repository.
+PyPI: **v2.4.1 is the current release** of this repository.
 
 ## License
 
