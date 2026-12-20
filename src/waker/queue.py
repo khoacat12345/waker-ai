@@ -97,6 +97,7 @@ QUEUE_SETTINGS_KEYS = frozenset(
         "poll_interval_sec",
         "auto_resume_interrupted",
         "max_auto_resumes",
+        "agent_command",
     }
 )
 QUEUE_JOB_SPEC_KEYS = frozenset(
@@ -111,6 +112,7 @@ QUEUE_JOB_SPEC_KEYS = frozenset(
         "phases",
         "profile",
         "adapter",
+        "agent_command",
         "model",
         "test",
         "max_cost_usd",
@@ -443,11 +445,13 @@ class QueueSettings:
     poll_interval_sec: float = 2.0
     auto_resume_interrupted: bool = True
     max_auto_resumes: int = 2
+    agent_command: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_profile": self.default_profile,
             "adapter": self.adapter,
+            "agent_command": self.agent_command,
             "model": self.model,
             "test": self.test,
             "stop_on_failure": self.stop_on_failure,
@@ -479,6 +483,12 @@ class QueueSettings:
                 f"{', '.join(PROFILE_NAMES)}; got {default_profile!r}"
             )
         adapter = _expect_nonempty_str("adapter", raw("adapter"))
+        agent_command_raw = raw("agent_command")
+        agent_command = (
+            None
+            if agent_command_raw is None
+            else _expect_nonempty_str("agent_command", agent_command_raw)
+        )
         model = _expect_optional_str("model", raw("model"))
         test = _expect_optional_str("test", raw("test"))
         stop_on_failure = _expect_bool(
@@ -510,6 +520,7 @@ class QueueSettings:
         return cls(
             default_profile=default_profile,
             adapter=adapter,
+            agent_command=agent_command,
             model=model,
             test=test,
             stop_on_failure=stop_on_failure,
@@ -534,6 +545,7 @@ class QueueJobSpec:
     phases: str = "auto"
     profile: str | None = None
     adapter: str | None = None
+    agent_command: str | None = None
     model: str | None = None
     test: str | None = None
     max_cost_usd: float = 0.0
@@ -568,6 +580,8 @@ class QueueJobSpec:
             data["profile"] = self.profile
         if self.adapter is not None:
             data["adapter"] = self.adapter
+        if self.agent_command is not None:
+            data["agent_command"] = self.agent_command
         if self.model is not None:
             data["model"] = self.model
         if self.test is not None:
@@ -669,6 +683,14 @@ class QueueJobSpec:
         adapter = _expect_optional_str(
             f"job {job_id}: adapter", mapping.get("adapter")
         )
+        agent_command_raw = mapping.get("agent_command")
+        agent_command = (
+            None
+            if agent_command_raw is None
+            else _expect_nonempty_str(
+                f"job {job_id}: agent_command", agent_command_raw
+            )
+        )
         model = _expect_optional_str(
             f"job {job_id}: model", mapping.get("model")
         )
@@ -717,6 +739,7 @@ class QueueJobSpec:
             phases=phases,
             profile=profile,
             adapter=adapter,
+            agent_command=agent_command,
             model=model,
             test=test,
             max_cost_usd=max_cost_usd,
@@ -2352,6 +2375,9 @@ def _queue_build_run_args(
     adapter = job.adapter or settings.adapter
     if adapter:
         args.extend(["--adapter", adapter])
+    agent_command = job.agent_command or settings.agent_command
+    if agent_command:
+        args.extend(["--agent", agent_command])
     model = job.model or settings.model
     if model:
         args.extend(["--model", model])
