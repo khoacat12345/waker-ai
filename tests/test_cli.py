@@ -258,7 +258,7 @@ def test_run_profile_large_overrides_old_timeout_defaults(
     assert run_id
     state = RunState.load(RunPaths(repo, run_id).state)
     assert state.profile == "large"
-    assert state.max_kicks == 8
+    assert state.max_kicks == 15
     assert state.turn_timeout == 1800
     assert state.verify_timeout == 900
     assert state.freeze_after == 600

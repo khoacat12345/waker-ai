@@ -15,14 +15,14 @@ jobs:
     title: Dogfood Night Queue runbook and README link
     tasks_file: docs/dogfood/j1-runbook.yaml
     max_cost_usd: 0.20
-    max_kicks: 2
+    max_kicks: 15
     on_failure: stop
 
   - id: j2-dogfood-skill-go
     title: Dogfood queue go and one All-Nighter window rules
     tasks_file: docs/dogfood/j2-skill-go.yaml
     max_cost_usd: 0.20
-    max_kicks: 2
+    max_kicks: 15
     depends_on:
       - j1-dogfood-runbook
     on_failure: stop

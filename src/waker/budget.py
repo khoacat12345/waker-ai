@@ -34,7 +34,7 @@ PROFILES: dict[str, Profile] = {
         max_wall_clock=1200.0,
         verify_timeout=120.0,
         freeze_after=180.0,
-        max_kicks=3,
+        max_kicks=15,
     ),
     "medium": Profile(
         name="medium",
@@ -42,7 +42,7 @@ PROFILES: dict[str, Profile] = {
         max_wall_clock=5400.0,
         verify_timeout=300.0,
         freeze_after=300.0,
-        max_kicks=5,
+        max_kicks=15,
     ),
     "large": Profile(
         name="large",
@@ -50,7 +50,7 @@ PROFILES: dict[str, Profile] = {
         max_wall_clock=18000.0,
         verify_timeout=900.0,
         freeze_after=600.0,
-        max_kicks=8,
+        max_kicks=15,
     ),
     "overnight": Profile(
         name="overnight",

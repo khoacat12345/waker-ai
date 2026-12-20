@@ -186,9 +186,9 @@ use the `/waker` fast path; non-TTY/chatbox mode never reads raw terminal keys.
 
 | Profile | Turn | Run | Verify | Freeze | Kicks |
 |---|---:|---:|---:|---:|---:|
-| `small` | 5m | 20m | 2m | 3m | 3 |
-| `medium` | 15m | 90m | 5m | 5m | 5 |
-| `large` | 30m | 5h | 15m | 10m | 8 |
+| `small` | 5m | 20m | 2m | 3m | 15 |
+| `medium` | 15m | 90m | 5m | 5m | 15 |
+| `large` | 30m | 5h | 15m | 10m | 15 |
 | `overnight` | 45m | 8h | 30m | 15m | 15 |
 
 ```bash
