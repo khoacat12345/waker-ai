@@ -59,7 +59,12 @@ def _add_run(sub, funcs) -> None:
     start.add_argument(
         "--watch-window",
         action="store_true",
-        help="open the Cyber-Deck in a separate Windows terminal",
+        help="force open the Cyber-Deck in a separate Windows terminal",
+    )
+    start.add_argument(
+        "--no-watch-window",
+        action="store_true",
+        help="do not auto-open the Cyber-Deck window",
     )
     start.set_defaults(func=cmd_start, detach=True)
 
@@ -482,7 +487,12 @@ def _add_queue(sub, funcs) -> None:
     queue_run.add_argument(
         "--watch-window",
         action="store_true",
-        help="open the All-Nighter deck in a separate Windows terminal",
+        help="force open the All-Nighter deck in a separate Windows terminal",
+    )
+    queue_run.add_argument(
+        "--no-watch-window",
+        action="store_true",
+        help="do not auto-open the All-Nighter window",
     )
     queue_run.set_defaults(func=funcs["queue_run"])
 
@@ -529,7 +539,12 @@ def _add_queue(sub, funcs) -> None:
     queue_resume.add_argument(
         "--watch-window",
         action="store_true",
-        help="open the All-Nighter deck in a separate Windows terminal",
+        help="force open the All-Nighter deck in a separate Windows terminal",
+    )
+    queue_resume.add_argument(
+        "--no-watch-window",
+        action="store_true",
+        help="do not auto-open the All-Nighter window",
     )
     queue_resume.set_defaults(func=funcs["queue_run"])
 

@@ -62,6 +62,9 @@ def repo(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def _disable_update_check(monkeypatch):
     monkeypatch.setenv("WAKER_UPDATE_CHECK", "0")
+    # Never spawn real terminal windows during tests; explicit unit tests
+    # monkeypatch the opener/env when exercising UI behavior.
+    monkeypatch.setenv("WAKER_NO_UI", "1")
 
 
 @pytest.fixture()

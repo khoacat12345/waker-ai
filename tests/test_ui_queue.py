@@ -558,6 +558,111 @@ def test_queue_watch_live_loop_updates_and_renders_final(
     assert "COMPLETED" in text
 
 
+def test_auto_watch_window_default_and_opt_out(monkeypatch):
+    from types import SimpleNamespace
+
+    from waker import cli as cli_module
+
+    monkeypatch.setattr(cli_module.sys, "platform", "win32")
+    monkeypatch.delenv("WAKER_NO_UI", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    default_args = SimpleNamespace(watch_window=False, no_watch_window=False)
+    assert cli_module._should_open_watch_window(default_args) is True
+    monkeypatch.setenv("WAKER_NO_UI", "1")
+    assert cli_module._should_open_watch_window(default_args) is False
+    assert (
+        cli_module._should_open_watch_window(
+            SimpleNamespace(watch_window=True, no_watch_window=False)
+        )
+        is True
+    )
+    assert (
+        cli_module._should_open_watch_window(
+            SimpleNamespace(watch_window=True, no_watch_window=True)
+        )
+        is False
+    )
+    monkeypatch.delenv("WAKER_NO_UI", raising=False)
+    monkeypatch.setenv("CI", "1")
+    assert cli_module._should_open_watch_window(default_args) is False
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(cli_module.sys, "platform", "linux")
+    assert cli_module._should_open_watch_window(default_args) is False
+
+
+def test_queue_run_detach_auto_watch_window_default(
+    repo: Path, monkeypatch, capsys
+):
+    from waker import cli as waker_cli
+
+    _make_queue_fixture(repo)
+    opened: list[Path] = []
+    monkeypatch.setattr(
+        queue_store,
+        "start_queue_detached",
+        lambda repo_arg, queue_id, extra_args=None: {
+            "pid": 4321,
+            "queue_id": queue_id,
+            "log": "log",
+            "argv": [],
+        },
+    )
+    monkeypatch.setattr(
+        "waker.ui_queue.open_queue_watch_window",
+        lambda repo_arg, **kwargs: opened.append(repo_arg) or "opened",
+    )
+    monkeypatch.setattr(waker_cli, "_auto_watch_enabled", lambda: True)
+
+    code = waker_cli.main(["queue", "run", "--repo", str(repo), "--detach"])
+    assert code == 0
+    assert len(opened) == 1
+    assert "Waker All-Nighter opened" in capsys.readouterr().out
+
+    code = waker_cli.main(
+        [
+            "queue",
+            "run",
+            "--repo",
+            str(repo),
+            "--detach",
+            "--no-watch-window",
+        ]
+    )
+    assert code == 0
+    assert opened == [repo]
+
+
+def test_watch_window_flag_overrides_and_opt_out():
+    from waker.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["start", "--repo", ".", "--no-watch-window"])
+    assert args.no_watch_window is True
+    args = parser.parse_args(
+        [
+            "queue",
+            "run",
+            "--repo",
+            ".",
+            "--detach",
+            "--no-watch-window",
+        ]
+    )
+    assert args.no_watch_window is True
+    args = parser.parse_args(
+        [
+            "queue",
+            "resume",
+            "--repo",
+            ".",
+            "--detach",
+            "--watch-window",
+        ]
+    )
+    assert args.watch_window is True
+    assert args.no_watch_window is False
+
+
 def test_queue_watch_cli_flags_and_mini(capsys, tmp_path: Path):
     from waker.cli import build_parser, main
 

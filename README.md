@@ -189,7 +189,7 @@ use the `/waker` fast path; non-TTY/chatbox mode never reads raw terminal keys.
 | `small` | 5m | 20m | 2m | 3m | 3 |
 | `medium` | 15m | 90m | 5m | 5m | 5 |
 | `large` | 30m | 5h | 15m | 10m | 8 |
-| `overnight` | 45m | 8h | 30m | 15m | 20 |
+| `overnight` | 45m | 8h | 30m | 15m | 15 |
 
 ```bash
 waker run --tasks .waker/tasks.yaml --profile large ...
@@ -446,8 +446,12 @@ waker queue report --morning --repo .
 `--watch-window` opens **exactly one All-Nighter window for the whole
 queue/night** and reuses that single window across every job and phase; it
 never opens one per job/phase (marker dedupe in `.waker/queue/watch.window`).
-On headless/non-Windows it skips the window and falls back to the printed
-`waker queue watch` / `--mini` command.
+On an interactive Windows desktop the window now opens **automatically** for
+`waker start`, `waker queue run` and `waker queue resume` (pass
+`--no-watch-window`, set `WAKER_NO_UI=1`, or set `CI=1` to opt out). Headless,
+non-Windows and CI runs skip the window and fall back to the printed
+`waker queue watch` / `--mini` command. An explicit `--watch-window` still
+forces it.
 
 Chat trigger: `@waker queue setup <mục tiêu>` (alias `@waker-queue-setup <mục tiêu>`).
 `@waker queue setup` with no prompt/goal/plan **always asks back first**:

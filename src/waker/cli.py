@@ -330,6 +330,24 @@ def cmd_resume(args) -> int:
     return result.exit_code
 
 
+def _auto_watch_enabled() -> bool:
+    """Auto-open the terminal UI on an interactive Windows desktop."""
+    if sys.platform != "win32":
+        return False
+    if os.environ.get("CI", "").strip():
+        return False
+    disabled = os.environ.get("WAKER_NO_UI", "").strip().lower()
+    return disabled not in {"1", "true", "yes", "on"}
+
+
+def _should_open_watch_window(args) -> bool:
+    if bool(getattr(args, "no_watch_window", False)):
+        return False
+    if bool(getattr(args, "watch_window", False)):
+        return True
+    return _auto_watch_enabled()
+
+
 def _open_start_watch_window(repo: str, run_id: str) -> None:
     try:
         from .ui import open_watch_window
@@ -402,7 +420,7 @@ def cmd_start(args) -> int:
                 file=sys.stderr,
             )
             return 1
-    if getattr(args, "watch_window", False):
+    if _should_open_watch_window(args):
         _open_start_watch_window(args.repo, run_id)
     print(json.dumps(record, ensure_ascii=False, indent=2))
     print(f"\nRunning in the background. Track: waker status --repo {args.repo} --run {run_id}")
@@ -2029,6 +2047,25 @@ def cmd_queue_retry(args) -> int:
     return 0
 
 
+def _open_queue_watch_cli(repo: Path) -> str:
+    try:
+        from .ui_queue import open_queue_watch_window
+
+        outcome = open_queue_watch_window(repo)
+    except Exception:
+        outcome = "unavailable"
+    if outcome == "opened":
+        print("Waker All-Nighter opened in a separate terminal.")
+    elif outcome == "already_open":
+        print("Waker All-Nighter window is already open.")
+    else:
+        print(
+            "warning: could not open the All-Nighter window.",
+            file=sys.stderr,
+        )
+    return outcome
+
+
 def cmd_queue_run(args) -> int:
     repo = Path(args.repo).resolve()
     if args.window is not None:
@@ -2069,21 +2106,12 @@ def cmd_queue_run(args) -> int:
             )
             return 1
         print(json.dumps(record, ensure_ascii=False, indent=2))
-        if getattr(args, "watch_window", False):
-            from .ui_queue import open_queue_watch_window
-
-            outcome = open_queue_watch_window(repo)
-            if outcome == "opened":
-                print("Waker All-Nighter opened in a separate terminal.")
-            elif outcome == "already_open":
-                print("Waker All-Nighter window is already open.")
-            else:
-                print(
-                    "warning: could not open the All-Nighter window.",
-                    file=sys.stderr,
-                )
+        if _should_open_watch_window(args):
+            _open_queue_watch_cli(repo)
         return 0
 
+    if _should_open_watch_window(args):
+        _open_queue_watch_cli(repo)
     try:
         final = queue_store.run_queue(
             repo,
