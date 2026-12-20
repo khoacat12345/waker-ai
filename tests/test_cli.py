@@ -585,7 +585,9 @@ def test_cli_resume_after_breaker(repo: Path, capsys):
     assert run_id
     capsys.readouterr()
 
-    second = main(["run", "--resume", run_id, "--repo", str(repo)])
+    second = main(
+        ["run", "--resume", run_id, "--repo", str(repo), "--max-kicks", "1"]
+    )
     assert second == 0
     assert (repo / "src" / "b.txt").exists()
 

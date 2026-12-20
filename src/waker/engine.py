@@ -383,8 +383,8 @@ class Engine(EnginePhaseMixin, EngineObserveMixin, EngineFinishMixin):
         state.diagnosis = None
         if max_kicks:
             state.max_kicks = max(max_kicks, state.kicks + 1)
-        else:
-            state.max_kicks = state.kicks + max(1, state.max_kicks)
+        # Without an explicit --max-kicks, resume preserves the original cap:
+        # extra generations must never accumulate more kicks silently.
         state.save(paths.state)
 
         ledger = (

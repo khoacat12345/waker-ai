@@ -100,7 +100,8 @@ waker run --tasks .waker/tasks.yaml \
   --test "pytest tests/ -q" \
   --max-kicks 5 --max-cost 0.50
 
-# 4) after a crash/reboot, continue the same run
+# 4) after a crash/reboot, continue the same run (preserves max_kicks; add
+#    --max-kicks N only when you explicitly want to raise the cap)
 waker run --resume <run_id> --repo .
 ```
 
