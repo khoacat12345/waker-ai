@@ -58,7 +58,7 @@ PROFILES: dict[str, Profile] = {
         max_wall_clock=28800.0,
         verify_timeout=1800.0,
         freeze_after=900.0,
-        max_kicks=12,
+        max_kicks=20,
     ),
 }
 

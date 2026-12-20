@@ -18,7 +18,7 @@ from waker.budget import (
         ("small", (300.0, 1200.0, 120.0, 180.0, 3)),
         ("medium", (900.0, 5400.0, 300.0, 300.0, 5)),
         ("large", (1800.0, 18000.0, 900.0, 600.0, 8)),
-        ("overnight", (2700.0, 28800.0, 1800.0, 900.0, 12)),
+        ("overnight", (2700.0, 28800.0, 1800.0, 900.0, 20)),
     ],
 )
 def test_profiles_match_contract(name: str, expected: tuple[float, ...]):
