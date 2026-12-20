@@ -16,6 +16,23 @@ every task has on-disk evidence and every gate is green.
 
 > Agent claims. Waker verifies. The disk decides.
 
+## Contents
+
+- [How to use Waker from start to finish](#how-to-use-waker-from-start-to-finish)
+- [What's new in v2.4.0](#whats-new-in-v240)
+- [Feature comparison](#feature-comparison)
+- [Install](#install)
+- [Quickstart (60 seconds)](#quickstart-60-seconds)
+- [Night Queue reference](#night-queue)
+- [Chatbox-first planning and timeout profiles](#chatbox-first-planning-and-timeout-profiles)
+- [Anti-Slop Audit & AST Watchdog](#anti-slop-audit--ast-watchdog-v20)
+- [Blind evaluation](#blind-evaluation-v11)
+- [How done is decided](#how-done-is-decided)
+- [Adapters](#adapters)
+- [Safety on Windows](#safety-on-windows)
+- [CLI reference](#cli)
+- [Status](#status)
+
 ```text
 $ waker run --tasks .waker/tasks.yaml --adapter opencode --test "pytest -q"
 
@@ -72,6 +89,439 @@ v2.4.0 is the Night Queue release — the largest product update since v2.0:
 - **Includes the v2.3.2 integrity hardening** (first published in this release):
   test-config protection, daemon bearer auth for non-loopback binds, explicit
   `--checkpoint auto|off|required` modes, and `CONTRACT_TAMPER` diagnosis.
+
+## How to use Waker from start to finish
+
+This is the complete operator walkthrough — install once, plan a contract,
+approve it, let Waker supervise the agent ("grind" through the work), watch it
+live, recover when needed, and read the final or morning report. It covers both
+**single runs** (one task/contract) and **Night Queue** (many jobs through the
+night).
+
+### 0. One-time setup (per machine)
+
+```bash
+# 1) install / upgrade Waker
+pip install --upgrade waker-ai
+# optional Windows PTY tier-3 (for text-mode TUIs without a headless flag)
+pip install --upgrade "waker-ai[pty]"
+
+# 2) verify installation and adapters
+waker --version
+waker doctor --inject-test
+
+# 3) install the chatbox skill globally (OpenCode / Claude / Gemini / generic)
+waker setup
+# or pick providers explicitly:
+waker install-skill --for opencode --global
+waker install-skill --for claude --global
+waker install-skill --for gemini --global
+waker install-skill --for generic
+
+# 4) restart your chat CLI once so it loads the waker skill
+```
+
+Then, inside each project repo you want Waker to supervise:
+
+```bash
+cd <your-repo>
+waker detect          # detects pytest / npm / cargo / go / make test
+```
+
+`waker setup` only installs the skill; it does not start any process. Re-run
+`waker install-skill ...` after upgrading Waker so the chatbox gets the latest
+skill rules, then restart the chat CLI.
+
+### 1. Choose your workflow
+
+| Goal | Mode | Entry point |
+|---|---|---|
+| One task or one contract, finish in minutes/hours while you stay nearby | **Single run** | `/waker ...` in chat, or `waker plan` + `waker start --detach` |
+| A list of jobs to run sequentially overnight, then read a morning report | **Night Queue** | `@waker queue setup <goal>` in chat, or `waker queue import ...` in CLI |
+
+Both modes use the same `waker` skill and the same evidence rules: only
+`git diff ∩ scope` + `verify` exit codes decide `DONE`. The agent's words are
+never evidence.
+
+### 2. Single-run workflow — one task, start to finish
+
+#### Step 1 — Plan the contract
+
+Chat (recommended when the skill is installed):
+
+```text
+/waker <your goal>
+```
+
+The skill first runs a short **Grill-Me Check**:
+
+- If your prompt already has goal + scope + verify + required inputs:
+  **0 questions** (silent pass).
+- If blocking info is missing: it asks at most **3 questions in one round**.
+- It never invents `scope` or `verify`; vague tasks stop and ask you to split.
+
+Or deterministic CLI (0 token):
+
+```bash
+# clear prompt with scope + verify -> tasks.yaml
+waker plan --prompt "Phase 1: auth, scope: src/auth/**, verify: pytest tests/auth -q" \
+  --out .waker/tasks.yaml --repo .
+
+# vague prompt -> one OpenCode planning turn writes the contract
+waker plan --via opencode --model <provider/model> \
+  --prompt "build an expense tracker app with login and Excel export" \
+  --out .waker/tasks.yaml --repo .
+
+# small task: one implicit phase; large task: phases + profile
+waker plan --prompt "..." --phases none
+waker plan --prompt "..." --phases auto --profile large --json
+```
+
+You can also paste or edit phase budgets in natural language before freezing;
+for example "increase P2 to 3h, keep P1 at 30m". Ask for approval again after
+any edit.
+
+#### Step 2 — Lint and review before starting
+
+```bash
+waker lint --tasks .waker/tasks.yaml --repo .
+```
+
+- Any **ERROR** (missing `scope`/`verify`, duplicate scope, empty verify) blocks
+  the start. Fix the contract or let a planning turn fill it; never start on a
+  dirty lint.
+- In chat, a large plan prints the phase table and asks one question:
+  `Run now? (ok / edit)`. Only `ok`, `1`, or `yes` counts as approval; a clear
+  small task (`/waker` explicit, ≤2 tasks, one phase) uses the fast path.
+- Waker never starts large work on a vague "maybe" — you must approve.
+
+#### Step 3 — Start the supervisor
+
+Foreground (visible in this terminal):
+
+```bash
+waker run --repo . --tasks .waker/tasks.yaml \
+  --adapter opencode --model <provider/model> \
+  --test "pytest tests/ -q" \
+  --profile medium --max-cost 1.0
+```
+
+Background / detached (survives closing the chatbox):
+
+```bash
+waker start --detach --repo . --tasks .waker/tasks.yaml \
+  --adapter opencode --model <provider/model> \
+  --test "pytest tests/ -q" \
+  --profile medium --max-cost 1.0
+```
+
+On Windows, use `--adapter generic --agent "claude -p --resume {session} {prompt}"`
+for Claude Code (beta T1) or `--adapter generic --agent "gemini -p {prompt}"`
+for Gemini CLI (T2; cost may be unmeasured).
+
+On an interactive Windows desktop, `waker start --detach` opens the Cyber-Deck
+window **automatically** (one window for this run). Disable with
+`--no-watch-window`, `WAKER_NO_UI=1`, or `CI=1`; force with `--watch-window`.
+
+#### Step 4 — Watch it live (read-only UI)
+
+```powershell
+waker status --repo .                         # table / JSON snapshot
+waker watch --repo . --run <run_id>           # terminal Cyber-Deck
+waker watch --repo . --run <run_id> --window  # separate Windows window (waits Enter)
+waker watch --repo . --run <run_id> --mini    # one-line fallback for SSH/chatbox
+waker dashboard --repo . --open               # optional web dashboard
+```
+
+The Cyber-Deck shows phase/task progress, test state, kicks, cost, event feed,
+and the anti-slop quality row. The laser-beam animation is active only while the
+run is genuinely running. Waker never shows synthetic progress.
+
+#### Step 5 — Stop, recover, or resume
+
+```bash
+waker stop --repo .                         # stop current run (process tree kill)
+waker status --repo . --format json         # machine-readable state
+waker report --repo .                       # acceptance report
+waker audit --all                           # optional repo-wide quality scan
+```
+
+- **Crash/reboot:** `waker run --resume <run_id> --repo .` continues the same
+  run and **preserves the original `max_kicks` cap** (kicks never accumulate).
+  Only pass `--max-kicks N` when you explicitly want to raise the cap.
+- **Phase timeout:** extend the timed-out phase budget before resuming:
+  `waker resume <run_id> --extend 30m --repo .` (keeps evidence, task status,
+  and contract hash).
+- **Blocked / failing:** read the report and kick history, fix the root cause
+  (missing input, environment, wrong scope) and start or resume. Never edit
+  tests to turn a run green; Waker detects test editing (`TAMPER`) and restores
+  the files.
+
+#### Step 6 — Read the final report
+
+`waker status` / `waker report` tells you the truth from disk:
+
+- `DONE` (exit 0) — every task has in-scope changes and every verify/gate
+  passed. Review `git diff` and commit/merge yourself; Waker never merges or
+  deploys.
+- `TIMEOUT` (exit 7) — turn/wall-clock or phase budget was exhausted. Extend a
+  timed-out phase or split the task.
+- `BREAKER` (exit 2) — kick or cost budget was exhausted. Inspect the report,
+  narrow the task, or explicitly raise `--max-kicks`/`--max-cost`.
+- `SLOP` (exit 6, abort policy) — blocking anti-slop finding; fix the listed
+  errors (kick policy makes the agent fix them first).
+- `BLOCKED` (exit 3) — the agent reported it needs a credential/input.
+- `SUSPECT_TEST` (exit 4) — tests look skipped/gamed/flaky; fix the test setup.
+- `CONTRACT_TAMPER` (exit 8) / `VAULT_TAMPER` (exit 5) — the frozen contract or
+  hidden-test vault changed; restore it and restart safely.
+- Mid-run wake-ups (`TAMPER`, `FALSE_DONE`, `THRASH`, `STALL`, `FROZEN`,
+  `HIDDEN_FAIL`, etc.) appear in the report's **Kick history** with the exact
+  reason injected into the agent's next prompt.
+
+### 3. Night Queue workflow — plan to morning report
+
+Night Queue is for "grind through this list while I sleep": one queue of jobs,
+run sequentially, with one approval gate and one All-Nighter window.
+
+#### Step 1 — Start from chat (natural language)
+
+```text
+@waker queue setup <goal>
+```
+
+Other valid inputs:
+
+- `@waker queue setup docs/night-plan.md` — use an existing plan file
+  (natural-language plan is converted by Architect mode; queue YAML is imported
+  directly).
+- `@waker queue setup` **zero-arg** — Waker **always asks back first**: if it
+  finds a candidate plan/handoff it restates it and asks
+  `Use this plan? (ok / other file / describe a new goal)`; if nothing exists it
+  runs a guided 3-question flow. It never silently picks, prepares, or runs a
+  plan from chat history or disk.
+- If a planning agent gave you a handoff block (`<!-- waker:handoff -->` with
+  `Plan:` and `Next:`), copy the `Next:` line to be explicit.
+
+#### Step 2 — Let the Architect convert it to a queue plan
+
+The setup flow converts your goal/plan into `docs/night-queue.yaml` (or
+validates an existing queue YAML), with these mandatory rules:
+
+- explicit phases, **no auto-wrap**; max **3 tasks/phase**, **15–30m** phase
+  budget, max **12 tasks** per default contract;
+- every task has real `scope` + `verify`; ambiguous items stay `needs_input`;
+- `depends_on`, `max_cost_usd`, and profile `overnight` included.
+
+Grill-Me asks **0 questions** only when your input is explicit (never zero-arg)
+**and** the setup agent's review finds no unresolved doubt. Otherwise it asks
+only the missing/ambiguous blocking items in one round (max 3): total/per-job
+cost cap (`max_total_cost_usd`, `max_cost_usd`), run window `HH:MM-HH:MM` +
+phase minutes, and failure policy (`stop_on_failure` default vs
+`--continue-on-failure`). If you say "whatever"/"up to you", it proposes safe
+defaults from `.waker/night-rules.yaml` and shows them in the approval table,
+never promising exact cost when the provider may not report it (`unknown/0`).
+
+The agent writes the plan to a tracked file and emits:
+
+```markdown
+<!-- waker:handoff -->
+Plan: docs/night-queue.yaml
+Next: @waker queue setup docs/night-queue.yaml
+<!-- /waker:handoff -->
+```
+
+#### Step 3 — Approval gate (required before arming)
+
+The agent prints an approval table with job id/title, phases/tasks, time budget,
+max cost per job, total cost cap, window, failure policy, and lint status
+(`ready` / `needs_input`), then asks exactly one question:
+
+```text
+Run overnight? (ok / edit)
+```
+
+Only `ok`, `1`, or `yes` counts as approval; anything else is feedback. No job
+is armed or run while any job is `needs_input`, and nothing runs before your
+explicit approval. If you edit the plan, the agent edits the source →
+`waker queue prepare` → prints the new table → asks again.
+
+#### Step 4 — Arm and launch (one night, one queue)
+
+After approval, the agent runs the equivalent of:
+
+```bash
+waker queue import --file docs/night-queue.yaml --repo .
+waker queue prepare --repo .
+waker queue arm --all --repo .          # --ready-only only if you explicitly agree
+waker queue run --detach --repo . \
+  --window 23:00-07:00 --max-total-cost 3.0 --watch-window
+```
+
+What happens next:
+
+- `prepare` generates and lints one contract per job; `arm` freezes the manifest
+  and contract hashes (`.waker/queue/manifest.yaml`, `spec_hash`, `armed_by`,
+  `approved_at`).
+- The queue daemon runs **one job at a time** in order under a repo lock. One
+  job = one contract = one Waker run/session. `depends_on` waits for
+  dependencies to succeed.
+- Default failure policy is `stop_on_failure: true`: a failed/timeout job stops
+  the queue and is never auto-retried. `on_failure: continue` (or
+  `--continue-on-failure`) continues independent jobs.
+- Only an `interrupted` job (crash/reboot while non-terminal) auto-resumes, via
+  detached `waker start --resume <run_id> --detach`, at most **2 times**
+  (`max_auto_resumes: 2`); after that the queue pauses with reason `interrupted`.
+- All profiles default to **15 kicks**; a job's `max_kicks` overrides it (never
+  adds on top). Resume preserves the cap and never accumulates kicks. `queue
+  retry <id>` creates a fresh attempt with a fresh 15-kick cap.
+
+**The All-Nighter window opens automatically** on an interactive Windows desktop
+for `waker queue run`, `waker queue resume`, and `waker start`. It opens
+**exactly one window for the whole queue/night** (`Waker All-Nighter`, running
+`waker queue watch`), reuses it across every job/phase, and dedupes with
+`.waker/queue/watch.window`; it never opens one per job/sub-phase. Opt out with
+`--no-watch-window`, `WAKER_NO_UI=1`, or `CI=1`; `--watch-window` forces it.
+On headless/non-Windows it prints the `waker queue watch` / `--mini` fallback.
+
+If you prefer pure CLI without chat, the manual flow is:
+`waker queue import` → `prepare` → `list` → `arm --all` (or `--ready-only`) →
+`run --detach` (same flags as above).
+
+#### Step 5 — During the night (no babysitting needed)
+
+- Watch the single All-Nighter deck: queue header, night ladder, event feed,
+  active job/run/phase/task telemetry. The laser-beam border animation runs only
+  while the queue is `running` and the daemon is alive; completed/paused queues
+  show a static final frame (honest UI, no fake progress).
+- Manual watch commands:
+  `waker queue watch --repo .`, `--window`, `--mini`, `--no-fx`.
+- Read real state any time:
+
+  ```bash
+  waker queue status --repo .
+  waker queue list --repo .
+  waker queue show <job_id> --repo .
+  ```
+
+- Chat controls:
+
+  ```text
+  @waker queue status        # read-only real state
+  @waker queue report        # morning/report summary
+  @waker queue pause         # finish current job, then pause
+  @waker queue stop          # stop current job + daemon
+  @waker queue resume        # resume paused/stopped queue with armed jobs
+  @waker queue retry <id>    # new attempt for failed/timeout/interrupted job
+  @waker queue go            # start an already prepared + armed queue
+  ```
+
+  `@waker queue go` reads state first: if `running`, it reports that and opens
+  no second daemon/window; if `paused`/`stopped`/`failed` with armed jobs it
+  runs `waker queue resume --detach --repo . --watch-window`; if prepared +
+  armed but not started it runs `waker queue run --detach --repo . --watch-window`;
+  if there are no armed jobs or any `needs_input` job it reports state and stops.
+  It **never auto-arms and never bypasses the approval gate**.
+
+- To change the plan mid-night: `waker queue stop --repo .` → edit the source →
+  `waker queue prepare --repo .` → approve again → `arm`. The armed manifest is
+  frozen, so editing `queue.yaml` alone is not reloaded by the daemon.
+
+#### Step 6 — Morning report and next action
+
+```bash
+waker queue report --morning --repo .
+# or in chat:
+@waker queue report
+```
+
+The report shows queue status, counts (`done` / `failed` / `timeout` / ...),
+total cost and tokens, jobs armed for the next night, and a per-job table with
+diagnosis, run id, attempt, resume count, duration, kicks, cost, tokens, max
+cost, contract path, and report path.
+
+Then drill into any job:
+
+```bash
+waker queue show <job_id> --repo .
+waker status --repo . --run <run_id>
+waker report --repo . --run <run_id>
+cat .waker/runs/<run_id>/report.md    # acceptance report + kick history
+cat .waker/queue/events.jsonl         # audit events
+```
+
+Decide the next action:
+
+| Report shows | What to do |
+|---|---|
+| All jobs `done` | Review `git diff` and test results; commit/merge yourself (Waker never merges/deploys). |
+| A job `failed` / `timeout` | Read its run report/kick history, fix the cause or narrow the task, then `waker queue retry <job_id> --repo .` (fresh attempt, fresh 15-kick cap). |
+| Queue stopped on failure, other jobs still armed | Fix/retry the failed job, then `waker queue resume --detach --repo . --watch-window` or `@waker queue go`. |
+| Jobs remain `armed` for the next night | Run the next night with `waker queue resume --detach --repo . --watch-window` (after your window starts) or `@waker queue go`. |
+| Job `needs_input` | Answer the missing scope/verify/cost/window detail, re-prepare, approve, re-arm. |
+| Plan changed | `stop` → edit source → `prepare` → approve (`Run overnight? (ok / edit)`) → `arm` → run. |
+
+For Gemini/generic queue workers (`adapter: generic`, `agent_command: "gemini -p {prompt}"`),
+cost may be unmeasured and recorded as `0`/unknown; check the per-job results
+yourself rather than trusting the cost number alone.
+
+### 4. Copy-paste command cheat sheet
+
+```bash
+# One-time
+pip install --upgrade waker-ai
+waker setup
+waker doctor --inject-test
+waker detect
+
+# Single run: plan -> lint -> start -> watch -> report
+waker plan --prompt "Phase 1: ..., scope: ..., verify: ..." --out .waker/tasks.yaml --repo .
+waker lint --tasks .waker/tasks.yaml --repo .
+waker start --detach --repo . --tasks .waker/tasks.yaml \
+  --adapter opencode --model <provider/model> --test "pytest -q" \
+  --profile medium --max-cost 1.0
+waker watch --repo . --run <run_id>            # --window / --mini
+waker status --repo .
+waker report --repo .
+waker stop --repo .
+
+# Resume / recover
+waker run --resume <run_id> --repo .           # preserves max_kicks
+waker resume <run_id> --extend 30m --repo .    # timed-out phase
+
+# Night Queue CLI (full flow)
+waker queue import --file docs/night-queue.yaml --repo .
+waker queue prepare --repo .
+waker queue list --repo .
+waker queue arm --all --repo .                 # or --ready-only when approved
+waker queue run --detach --repo . --window 23:00-07:00 --max-total-cost 3.0 --watch-window
+waker queue status --repo .
+waker queue watch --repo .                     # --window / --mini / --no-fx
+waker queue report --morning --repo .
+waker queue pause --repo .
+waker queue stop --repo .
+waker queue resume --detach --repo . --watch-window
+waker queue retry <job_id> --repo .
+```
+
+Chat triggers: `/waker <goal>`, `@waker queue setup <goal>`,
+`@waker queue setup <plan-file>`, `@waker queue setup` (zero-arg — always asks
+back first), `@waker queue go`, `@waker queue status|report|pause|stop|resume`,
+`@waker queue retry <id>`.
+
+### 5. Safety rules that apply to every mode
+
+- Never start/arm/run before explicit approval; never bypass the approval gate
+  or auto-arm from chat.
+- Never invent `scope` or `verify`; ambiguous work stays `needs_input` or gets a
+  blocking question.
+- Never edit tests or `tasks.yaml` after starting; Waker hashes both and reports
+  `TAMPER` / `CONTRACT_TAMPER`.
+- Waker never merges, deploys, or rewrites history. Only the disk evidence and
+  verify exit codes decide `DONE`; review the diff and commit yourself.
+- Cost guards are exact only for OpenCode. Claude is best-effort; generic/PTY
+  workers (including Gemini via `agent_command`) may report `0`/unknown cost.
+- One All-Nighter window per queue/night, and one Cyber-Deck window per run;
+  never start a second daemon/window to "watch" the same work.
 
 ## Feature comparison
 
