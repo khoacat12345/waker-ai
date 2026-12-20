@@ -8,9 +8,7 @@ currently running Waker job rendered with the original deck panels.
 
 from __future__ import annotations
 
-import json
-import sys
-import time
+import json, sys, time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -927,63 +925,26 @@ def _footer(compact: bool) -> Text:
     return line
 
 
-def open_queue_watch_window(
-    repo: str | Path,
-    *,
-    no_fx: bool = False,
-    hold: bool = True,
-) -> str:
-    """Open one All-Nighter watch window per queue, deduped by marker PID.
-
-    Returns ``"opened"``, ``"already_open"`` or ``"unavailable"``.
-    """
+def open_queue_watch_window(repo: str | Path, *, no_fx: bool = False, hold: bool = True) -> str:
+    """Open one All-Nighter watch window per queue, deduped by marker PID."""
     if sys.platform != "win32":
         return "unavailable"
     root = Path(repo).resolve()
     marker = root / ".waker" / "queue" / "watch.window"
     if marker.exists():
         try:
-            payload = json.loads(marker.read_text(encoding="utf-8"))
-            pid = int(payload.get("pid") or 0) if isinstance(payload, dict) else 0
-        except (OSError, TypeError, ValueError):
+            pid = int(json.loads(marker.read_text(encoding="utf-8")).get("pid") or 0)
+        except (OSError, TypeError, ValueError, AttributeError):
             pid = 0
         if pid > 0 and winproc.pid_alive(pid):
             return "already_open"
-        try:
-            marker.unlink()
-        except OSError:
-            return "unavailable"
-    command = [
-        "cmd.exe",
-        "/c",
-        "start",
-        "Waker All-Nighter",
-        "/wait",
-        sys.executable,
-        "-m",
-        "waker",
-        "queue",
-        "watch",
-        "--repo",
-        str(root),
-    ]
-    if no_fx:
-        command.append("--no-fx")
-    if hold:
-        command.append("--hold")
+    command = ["cmd.exe", "/c", "start", "Waker All-Nighter", "/wait", sys.executable, "-m", "waker", "queue", "watch", "--repo", str(root)] + (["--no-fx"] if no_fx else []) + (["--hold"] if hold else [])
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
+        if marker.exists():
+            marker.unlink()
         process = winproc.popen_visible(command, cwd=str(root))
-        marker.write_text(
-            json.dumps(
-                {
-                    "pid": int(getattr(process, "pid", 0) or 0),
-                    "started": time.time(),
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+        marker.write_text(json.dumps({"pid": int(getattr(process, "pid", 0) or 0), "started": time.time()}), encoding="utf-8")
     except OSError:
         return "unavailable"
     return "opened"

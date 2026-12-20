@@ -330,6 +330,23 @@ def cmd_resume(args) -> int:
     return result.exit_code
 
 
+def _open_start_watch_window(repo: str, run_id: str) -> None:
+    try:
+        from .ui import open_watch_window
+
+        opened = open_watch_window(repo, run_id, hold=True)
+    except Exception as exc:
+        print(
+            f"warning: could not open the Cyber-Deck window: {exc}",
+            file=sys.stderr,
+        )
+        return
+    if opened:
+        print("Waker Cyber-Deck opened in a separate terminal.")
+    else:
+        print("warning: could not open the Cyber-Deck window.", file=sys.stderr)
+
+
 def cmd_start(args) -> int:
     if not args.resume:
         bundle = _load_contract(args)
@@ -386,23 +403,7 @@ def cmd_start(args) -> int:
             )
             return 1
     if getattr(args, "watch_window", False):
-        try:
-            from .ui import open_watch_window
-
-            opened = open_watch_window(args.repo, run_id, hold=True)
-        except Exception as exc:
-            print(
-                f"warning: could not open the Cyber-Deck window: {exc}",
-                file=sys.stderr,
-            )
-        else:
-            if opened:
-                print("Waker Cyber-Deck opened in a separate terminal.")
-            else:
-                print(
-                    "warning: could not open the Cyber-Deck window.",
-                    file=sys.stderr,
-                )
+        _open_start_watch_window(args.repo, run_id)
     print(json.dumps(record, ensure_ascii=False, indent=2))
     print(f"\nRunning in the background. Track: waker status --repo {args.repo} --run {run_id}")
     print(f"Live view: waker watch --repo {args.repo}")
