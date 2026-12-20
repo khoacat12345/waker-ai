@@ -1,52 +1,55 @@
 # Night Queue Runbook
 
-Tài liệu vận hành **Night Queue** của Waker: lập kế hoạch từ chat hoặc CLI, xin
-duyệt trước khi chạy, chạy nền qua đêm và đọc báo cáo buổi sáng.
+Operational guide for Waker **Night Queue**: plan from chat or CLI, get explicit
+approval, run a supervised queue of jobs overnight, and read the morning report.
 
-## 1. Trigger từ chat: `@waker queue setup`
+## 1. Chat trigger: `@waker queue setup`
 
-Câu lệnh chuẩn:
+Canonical command:
 
 ```text
-@waker queue setup <mục tiêu>
+@waker queue setup <goal>
 ```
 
-Alias được chấp nhận: `@waker-queue-setup <mục tiêu>`. Dùng chung một skill
-`waker` cho cả chế độ đơn lẻ và Night Queue; không tạo skill riêng.
+Alias accepted: `@waker-queue-setup <goal>`. Both single-run mode and Night
+Queue use the same `waker` skill; do not create a separate skill.
 
-Các dạng đầu vào:
+Input forms:
 
-- `@waker queue setup <goal>` — tạo plan mới từ mục tiêu bằng ngôn ngữ tự nhiên.
-- `@waker queue setup <plan-file>` — đọc file plan đã có (plan văn xuôi sẽ được
-  Architect chuyển thành `docs/night-queue.yaml`; YAML queue có sẵn thì
-  import/prepare trực tiếp).
-- `@waker queue setup` **zero-arg, không có prompt/goal/plan** — **ALWAYS ASK BACK**: luôn hỏi lại trước, tuyệt đối không tự chọn, tự chuyển đổi, tự
-  prepare hay tự chạy plan nào từ chatbox hoặc ổ đĩa.
-  - Nếu chatbox có plan/handoff hoặc file ứng viên, trích dẫn đường dẫn/tiêu
-    đề/tóm tắt và hỏi một câu xác nhận (ví dụ
-    `Dùng plan này? (ok / file khác / mô tả mục tiêu mới)`), rồi chờ trả lời.
-  - Nếu chưa có plan nào, chạy Grill-Me dẫn dắt để hỏi mục tiêu và thông tin
-    còn thiếu (tối đa 3 câu hỏi trong một vòng).
-  - Zero-arg không bao giờ được hưởng skip 0 câu hỏi, kể cả khi plan trông có
-    vẻ đầy đủ.
+- `@waker queue setup <goal>` — create a new plan from a plain-language goal.
+- `@waker queue setup <plan-file>` — read an existing plan file (Architect mode
+  converts a natural-language plan into `docs/night-queue.yaml`; an existing
+  queue YAML is imported/prepared directly).
+- `@waker queue setup` **zero-arg, no prompt/goal/plan** — **ALWAYS ASK BACK
+  FIRST**: always ask back before doing anything; never silently pick, convert,
+  prepare, or run any plan from the chatbox or disk.
+  - If the chatbox has a plan/handoff or candidate file, restate the
+    path/title/summary and ask one confirmation question, for example
+    `Use this plan? (ok / other file / describe a new goal)`, then wait for the
+    reply.
+  - If no plan exists yet, run the guided Grill-Me to ask for the goal and the
+    missing blocking information (at most 3 questions in one round).
+  - Zero-arg never qualifies for the 0-question skip, even when a plan looks
+    complete.
 
-### Khi nào được hỏi 0 câu hỏi?
+### When are 0 questions allowed?
 
-Chỉ khi **cả hai** điều kiện đúng:
+Only when **both** conditions are true:
 
-1. Người dùng cung cấp prompt/goal/plan rõ ràng (không bao giờ là zero-arg) và
-   plan được chọn không mơ hồ.
-2. Agent review plan không còn khúc mắc: goal/scope/verify cụ thể, cost cap
-   (`max_total_cost_usd`, `max_cost_usd`), window + phase budget, failure
-   policy đều rõ hoặc người dùng đã giao mặc định an toàn, không có mâu thuẫn.
+1. The user supplied an explicit prompt/goal/plan reference (never zero-arg)
+   and the chosen plan is unambiguous.
+2. The setup agent's review finds no unresolved doubt: goal/scope/verify are
+   concrete, cost caps (`max_total_cost_usd`, `max_cost_usd`), window + phase
+   budgets, and failure policy are clear or the user explicitly delegated them
+   to safe defaults, with no remaining conflict.
 
-Nếu thiếu hoặc chưa rõ bất cứ mục nào, phải hỏi lại trước khi prepare; không
-tự đoán từ lịch sử chat cũ. Không bao giờ tự bịa `scope` hoặc `verify`.
+If any item is missing or unclear, ask back before preparing; never guess from
+old chat history. Never invent `scope` or `verify`.
 
-### Handoff từ agent lập kế hoạch
+### Handoff from the planning agent
 
-Agent lập kế hoạch lưu plan vào file tracked và phát khối handoff để người
-dùng copy không cần viết prompt:
+The planning agent saves the plan to a tracked file and emits a handoff block
+the user can copy without writing a prompt:
 
 ```markdown
 <!-- waker:handoff -->
@@ -55,40 +58,41 @@ Next: @waker queue setup docs/night-plan.md
 <!-- /waker:handoff -->
 ```
 
-Nếu plan đã là Waker queue YAML, dùng `Plan: docs/night-queue.yaml` và
-`Next: @waker queue setup docs/night-queue.yaml`. Người dùng có thể copy dòng
-`Next` (kèm file plan rõ ràng) để bỏ qua câu hỏi chọn plan, hoặc gõ zero-arg
-và xác nhận plan trước.
+If the plan is already Waker queue YAML, use `Plan: docs/night-queue.yaml` and
+`Next: @waker queue setup docs/night-queue.yaml`. The user can copy the `Next`
+line (which includes the explicit plan file) to skip plan-selection questions,
+or type zero-arg `@waker queue setup` and confirm the plan first.
 
-### Architect mode và Grill-Me
+### Architect mode and Grill-Me
 
-- Phases là bắt buộc và tường minh: **không auto-wrap**; mỗi phase tối đa 3
-  task, budget phase 15–30 phút, mỗi task có `scope` + `verify` thật, kèm
-  `depends_on`, `max_cost_usd`, profile `overnight`.
-- Hỏi bổ sung (một vòng, tối đa 3 câu) nếu thiếu: cost cap cả đêm + theo job;
-  run window `HH:MM-HH:MM` (hỗ trợ qua nửa đêm) + max phase minutes + profile;
-  failure policy.
-- Không hứa cost chính xác trước khi chạy: provider không báo cost thì ghi
-  `unknown/0`.
+- Phases are mandatory and explicit: **no auto-wrap**; each phase has at most 3
+  tasks, phase budget 15–30 minutes, and every task has a real `scope` +
+  `verify`, plus `depends_on`, `max_cost_usd`, and profile `overnight`.
+- Ask follow-up questions (one round, at most 3 questions) if missing: total
+  night cost cap + per-job cap; run window `HH:MM-HH:MM` (crossing midnight
+  supported) + max phase minutes + profile; failure policy.
+- Never promise exact cost before the run: if the provider does not report
+  cost, record `unknown/0`.
 
 ## 2. Approval gate
 
-Trước khi arm, in bảng duyệt: job id/title, phases/tasks, time budget,
-max cost/job, tổng cost cap, window, failure policy và lint status
+Before arming, print the approval table: job id/title, phases/tasks, time
+budget, max cost/job, total cost cap, window, failure policy, and lint status
 (`ready` / `needs_input`).
 
-Hỏi đúng một câu:
+Ask exactly one question:
 
 ```text
-Chạy qua đêm? (ok / sửa)
+Run overnight? (ok / edit)
 ```
 
-Chỉ `ok`, `1` hoặc `chạy` mới tính là duyệt; mọi câu trả lời khác là phản hồi
-để sửa. Không arm và không chạy khi còn job `needs_input` hoặc chưa có duyệt
-tường minh. Nếu người dùng sửa plan: sửa queue source → `waker queue prepare`
-→ in lại bảng duyệt → hỏi lại `Chạy qua đêm? (ok / sửa)`.
+Only `ok`, `1`, or `yes` counts as approval; anything else is feedback to edit
+the plan. Never arm or run while any job is `needs_input` or before explicit
+approval. If the user edits the plan: edit the queue source → `waker queue
+prepare` → print the approval table again → ask `Run overnight? (ok / edit)`
+again.
 
-## 3. CLI vận hành
+## 3. CLI operations
 
 ### Import → prepare → arm → run
 
@@ -97,7 +101,7 @@ waker queue import --file docs/night-queue.yaml --repo .
 waker queue prepare --repo .
 waker queue list --repo .
 waker queue arm --all --repo .
-# hoặc, chỉ khi người dùng đồng ý bỏ qua job needs_input:
+# or, only if the user explicitly agrees to skip needs_input jobs:
 waker queue arm --ready-only --repo .
 waker queue run --detach --repo . --window 23:00-07:00 --max-total-cost 3.0 --watch-window
 waker queue status --repo .
@@ -105,23 +109,30 @@ waker queue watch --repo .
 waker queue report --morning --repo .
 ```
 
-- `queue arm --all`: arm toàn bộ job hợp lệ; nếu còn `needs_input` thì không
-  được coi là sẵn sàng chạy.
-- `queue arm --ready-only`: chỉ arm các job `ready`, bỏ qua `needs_input`/draft
-  và phải liệt kê rõ các job bị bỏ qua.
-- `queue run --detach`: chạy queue daemon ở nền; `--window` giới hạn khung giờ
-  chạy, `--max-total-cost` đặt trần cost cả queue.
+- `queue arm --all`: arm all valid jobs; if any job is still `needs_input`, the
+  queue is not considered ready to run.
+- `queue arm --ready-only`: arm only `ready` jobs, skip `needs_input`/draft
+  jobs, and list the skipped jobs clearly.
+- `queue run --detach`: run the queue daemon in the background; `--window`
+  limits the run window, `--max-total-cost` sets the whole-queue cost cap.
 
-### Một cửa sổ All-Nighter duy nhất
+### One All-Nighter window
 
-`--watch-window` mở **đúng một cửa sổ All-Nighter cho toàn bộ queue/đêm**
-(`Waker All-Nighter`, dùng `waker queue watch`) và giữ cửa sổ đó cập nhật xuyên
-suốt mọi job và mọi phase. Không mở thêm cửa sổ theo từng job/phase; nếu đã có
-cửa sổ đang mở cho repo này thì tái sử dụng (marker dedupe
-`.waker/queue/watch.window`). Trên môi trường headless/không phải Windows, bỏ
-qua cửa sổ và in lệnh `waker queue watch` / `--mini` thay thế.
+`--watch-window` opens **exactly one All-Nighter window for the whole queue/night**
+(`Waker All-Nighter`, running `waker queue watch`) and keeps that single window
+updating across every job and phase. Never open an extra window per job/phase;
+if a window is already open for this repo, reuse it (marker dedupe in
+`.waker/queue/watch.window`). On headless/non-Windows environments, skip the
+window and print the fallback `waker queue watch` / `--mini` command.
 
-Có thể mở cửa sổ thủ công bằng:
+On an interactive Windows desktop the window now opens **automatically** for
+`waker start`, `waker queue run`, and `waker queue resume` (pass
+`--no-watch-window`, set `WAKER_NO_UI=1`, or set `CI=1` to opt out; an explicit
+`--watch-window` still forces it). The deck uses the same Cyber-Deck laser
+beam animation as `waker watch`, active only while the queue is genuinely
+running and the daemon is alive; completed/paused queues render a static frame.
+
+Open the window manually with:
 
 ```bash
 waker queue watch --repo . --window
@@ -129,75 +140,82 @@ waker queue watch --repo . --window
 
 ### `@waker queue go`
 
-`@waker queue go` chỉ khởi động **queue đã được prepare + arm sẵn**; không lập
-kế hoạch lại, không hỏi duyệt lại (duyệt đã diễn ra ở setup/arm):
+`@waker queue go` only starts a queue that is **already prepared + armed**; it
+never re-plans and never re-asks approval (approval already happened at
+setup/arm):
 
-- Queue đang `running`: báo đang chạy, không khởi động daemon thứ hai, không mở
-  thêm cửa sổ.
-- Queue `paused`/`stopped`/`failed` nhưng còn job armed: chạy
+- Queue is `running`: report that it is running; do not start a second daemon
+  and do not open another window.
+- Queue is `paused`/`stopped`/`failed` with armed jobs remaining: run
   `waker queue resume --detach --repo . --watch-window`.
-- Đã prepare + arm và chưa chạy: chạy
+- Queue is prepared + armed and not started yet: run
   `waker queue run --detach --repo . --watch-window`.
-- Không có job armed hoặc còn `needs_input`: báo trạng thái và dừng; **không
-  tự arm, không bỏ qua approval gate**.
+- No armed jobs or any `needs_input`: report the state and stop; **never
+  auto-arm and never bypass the approval gate**.
 
 ### Pause / stop / resume / retry
 
 ```bash
-waker queue pause --repo .       # kết thúc job hiện tại rồi tạm dừng queue
-waker queue stop --repo .        # dừng job hiện tại và queue daemon
+waker queue pause --repo .       # finish the current job, then pause the queue
+waker queue stop --repo .        # stop the current job and the queue daemon
 waker queue resume --detach --repo . --watch-window
-waker queue retry <id> --repo .  # chạy lại job failed/timeout/interrupted
+waker queue retry <id> --repo .  # retry a failed/timeout/interrupted job
 ```
 
-- `pause`: chờ job hiện tại xong rồi dừng nhận job mới.
-- `stop`: dừng khẩn cấp, kill process tree của worker.
-- `resume`: tiếp tục queue đang paused/stopped (hoặc reattach job còn sống),
-  không tạo attempt mới cho job đã fail.
-- `retry <id>`: tạo attempt mới (run id mới, `attempt += 1`, reset
-  `resume_count = 0`) cho job `failed`/`timeout`/`interrupted`.
+- `pause`: wait for the current job to finish, then stop accepting new jobs.
+- `stop`: emergency stop; kill the worker process tree.
+- `resume`: continue a paused/stopped queue (or reattach a live job), without
+  creating a new attempt for an already-failed job.
+- `retry <id>`: create a new attempt (new run id, `attempt += 1`, reset
+  `resume_count = 0`) for a `failed`/`timeout`/`interrupted` job.
 
-## 4. Luật thực thi ban đêm
+## 4. Night execution rules
 
-- **Tuần tự 1 job tại một thời điểm** theo thứ tự queue, không chạy song song.
-- **Repo lock**: mỗi repo chỉ có một queue daemon giữ lock; stale lock được
-  kiểm tra khi khởi động lại.
-- **`depends_on`**: job chỉ được chạy khi mọi job phụ thuộc đã hoàn tất thành
-  công.
-- **Failure policy mặc định `stop_on_failure: true`**: job fail/timeout dừng
-  queue (không tự retry job terminal). Có thể đặt `on_failure: continue` cho
-  từng job (hoặc `--continue-on-failure`) để tiếp tục các job độc lập còn lại.
-- **Interrupted auto-resume**: nếu job bị gián đoạn do crash/reboot (Waker PID
-  chết khi run chưa terminal), queue tự động resume bằng detached
-  `waker start --resume <run_id> --detach`, tối đa **2 lần** (`max_auto_resumes:
-  2`); quá giới hạn hoặc resume lỗi thì queue `paused` với lý do `interrupted`.
-  Không dùng `waker resume` foreground cho auto-resume. Lỗi terminal
-  (`BREAKER`, `TIMEOUT`, `SUSPECT_TEST`, ...) không auto-resume; chỉ retry bằng
-  `queue retry <id>`.
-- Manifest đã arm được freeze (`.waker/queue/manifest.yaml` + `spec_hash`);
-  sửa `queue.yaml` giữa đêm không được daemon nạp lại. Muốn đổi plan: `stop` →
-  sửa → `prepare` → duyệt lại → `arm`.
+- **One job at a time, sequentially** in queue order; no parallel jobs.
+- **One job = one contract = one run/session**.
+- **Repo lock**: only one queue daemon holds the lock per repo; stale locks are
+  checked on restart.
+- **`depends_on`**: a job only runs after every dependency has completed
+  successfully.
+- **Default failure policy `stop_on_failure: true`**: a failed/timeout job stops
+  the queue (terminal jobs are never auto-retried). Set `on_failure: continue`
+  per job (or `--continue-on-failure`) to continue remaining independent jobs.
+- **Interrupted auto-resume**: if a job was interrupted by crash/reboot (Waker
+  PID died while the run was non-terminal), the queue auto-resumes with
+  detached `waker start --resume <run_id> --detach`, at most **2 times**
+  (`max_auto_resumes: 2`); past the limit or if resume fails, the queue becomes
+  `paused` with reason `interrupted`. Never use foreground `waker resume` for
+  auto-resume. Terminal failures (`BREAKER`, `TIMEOUT`, `SUSPECT_TEST`, ...) are
+  not auto-resumed; retry them only with `queue retry <id>`.
+- **Kick cap**: all timeout profiles (`small`, `medium`, `large`, `overnight`)
+  default to **15 kicks**. Resume preserves the original cap and never
+  accumulates kicks; only an explicit `--max-kicks N` raises it. `queue retry`
+  starts a fresh attempt with a fresh 15-kick cap (no cross-attempt
+  accumulation).
+- **Frozen manifest**: an armed queue freezes `.waker/queue/manifest.yaml` +
+  `spec_hash`; editing `queue.yaml` mid-night is not reloaded by the daemon. To
+  change the plan: `stop` → edit → `prepare` → approve again → `arm`.
 
-## 5. Log, state và báo cáo
+## 5. Logs, state, and reports
 
-- `.waker/queue/state.json` — nguồn sự thật runtime của queue (atomic write):
-  status, queue_id, current job/attempt, trạng thái từng job, cost, resume_count.
-- `.waker/queue/events.jsonl` — audit events append-only (mỗi dòng một JSON:
+- `.waker/queue/state.json` — queue runtime source of truth (atomic write):
+  status, queue_id, current job/attempt, per-job status, cost, resume_count.
+- `.waker/queue/events.jsonl` — append-only audit events (one JSON per line:
   `job.started`, `job.finished`, `job.auto_resumed`, ...).
-- `.waker/queue/report.md` — morning report của queue, sinh bởi
+- `.waker/queue/report.md` — queue morning report generated by
   `waker queue report --morning`.
-- `.waker/runs/<run_id>/run.json` — state của từng Waker run thuộc job.
-- `.waker/runs/<run_id>/report.md` — báo cáo acceptance của từng run.
-- `.waker/runs/<run_id>/kick-*/prompt.txt` — prompt đã gửi cho agent ở từng
-  kick (dùng để điều tra vì sao agent làm sai hoặc bị wake lại).
+- `.waker/runs/<run_id>/run.json` — state of each Waker run belonging to a job.
+- `.waker/runs/<run_id>/report.md` — acceptance report of each run.
+- `.waker/runs/<run_id>/kick-*/prompt.txt` — prompts sent to the agent on each
+  kick (useful for investigating why the agent failed or was woken again).
 
-Đọc trạng thái thật từ `waker queue status --repo .` và
-`waker queue report --morning --repo .`; không đoán trạng thái từ trí nhớ chat.
+Read the real state from `waker queue status --repo .` and
+`waker queue report --morning --repo .`; never guess state from chat memory.
 
-## 6. An toàn
+## 6. Safety
 
-- Không bao giờ arm hoặc chạy trước khi có duyệt; không merge/deploy; không
-  sửa test để pass; không bịa `scope`/`verify`.
-- Sau khi cập nhật skill/CLI, nhắc người dùng đồng bộ skill đã cài bằng
-  `waker setup` hoặc `waker install-skill --for opencode|claude|gemini|generic`
-  rồi khởi động lại chat CLI.
+- Never arm or run before approval; never merge or deploy; never edit tests to
+  pass; never invent `scope`/`verify`.
+- After updating the skill/CLI, remind the user to sync installed skills with
+  `waker setup` or `waker install-skill --for opencode|claude|gemini|generic`,
+  then restart the chat CLI.

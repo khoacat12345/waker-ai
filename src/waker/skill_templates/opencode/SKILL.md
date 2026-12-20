@@ -49,7 +49,7 @@ Rules:
   library choices, or visual style.
 - Never invent `scope` or `verify`.
 - Never answer your own questions.
-- If the user replies "whatever you decide", "tùy bạn", or similar for a
+- If the user replies "whatever you decide", "up to you", or similar for a
   preference, record it as a `preference` and choose a safe default.
 - If the user says "whatever" for `scope` or `verify`, do **not** treat that as
   permission to guess: stop and ask them to provide or split the task.
@@ -59,12 +59,12 @@ Rules:
 Suggested format:
 
 ```text
-Grill-Me — cần chốt 2 điểm trước khi freeze contract:
+Grill-Me — need to lock 2 points before freezing the contract:
 
-1. Scope: auth sửa trong src/auth/** hay cả src/api/**?
-2. Verify: dùng pytest tests/auth -q hay cần thêm case login sai trả 401?
+1. Scope: should auth changes stay in src/auth/** or also include src/api/**?
+2. Verify: use pytest tests/auth -q or add a wrong-password 401 test?
 
-Trả lời xong mình mới tạo tasks.yaml.
+I will create tasks.yaml after your answers.
 ```
 
 ## Start a new run
@@ -98,8 +98,8 @@ Trả lời xong mình mới tạo tasks.yaml.
      has ≤2 tasks in one phase. Print a one-line summary, then start immediately
      with `--phases none`; do not ask an extra phase question.
    - **Large review path:** print the phase table and any warnings, then ask
-     exactly one question: `Chạy luôn? (ok / sửa)`. Wait for `ok`, `1`, or
-     `chạy`; do not start before that.
+     exactly one question: `Run now? (ok / edit)`. Wait for `ok`, `1`, or
+     `yes`; do not start before that.
 6. When the user agrees (or the small fast path applies), start the run:
 
 ```bash
@@ -131,16 +131,16 @@ This section applies when running inside a chatbox, not a raw terminal.
   individual keys. They can block the chatbox. Use normal conversational text.
 - For a large task, after `waker plan --phases auto` show:
   ```text
-  Mình đề xuất 3 phase (profile large, cap 5h):
+  Proposed 3 phases (profile large, cap 5h):
   P1  Auth & JWT      T1–T3   45m
   P2  Stripe Payment  T4–T7   2h
   P3  E2E & Security  T8–T9   30m
-  Chạy luôn? (ok / sửa)
+  Run now? (ok / edit)
   ```
-- Accept exactly `ok`, `1`, or `chạy` as approval. Anything else is feedback,
+- Accept exactly `ok`, `1`, or `yes` as approval. Anything else is feedback,
   not approval.
-- If the user edits in natural language (for example “tăng P2 lên 3h, P1 còn
-  30m”):
+- If the user edits in natural language (for example "increase P2 to 3h, keep
+  P1 at 30m"):
   1. Update the matching phase objects in `.waker/tasks.yaml`.
   2. Run `waker lint --tasks .waker/tasks.yaml --repo <repo>`.
   3. Show a short confirmation of the new budgets and lint result.
@@ -165,6 +165,10 @@ waker watch --repo . --run <run_id> --window
 # SSH / no GUI / chatbox fallback
 waker watch --repo . --run <run_id> --mini
 ```
+
+On an interactive Windows desktop, `waker start --detach` opens that separate
+Cyber-Deck window automatically; pass `--no-watch-window` (or set
+`WAKER_NO_UI=1` / `CI=1`) to opt out, or `--watch-window` to force it.
 
 `--hold` is only relevant to the separate `--window` process; do not use raw
 key reads in a chatbox. For non-Windows or unavailable GUI, `--window` falls
@@ -203,7 +207,7 @@ When the user says "blind grading", "hidden test", or "Kaggle mode":
 
 - If lint has an ERROR, **do not start** and **do not ask "OK to run"**.
 - In chatbox mode, never use raw key reads or `[Enter]/[e]` prompts.
-- No explicit `ok` / `1` / `chạy` means no large-run start.
+- No explicit `ok` / `1` / `yes` means no large-run start.
 - Do not edit `tasks.yaml` after starting (the hash will report TAMPER).
 - Do not edit test files. To change tests, stop the run, edit, and restart.
 - Do not say "done" — only read `status`/`report`.
@@ -212,8 +216,8 @@ When the user says "blind grading", "hidden test", or "Kaggle mode":
 
 ## Night Queue (`@waker queue ...`)
 
-Canonical trigger: `@waker queue setup <mục tiêu>`.
-Alias accepted: `@waker-queue-setup <mục tiêu>`.
+Canonical trigger: `@waker queue setup <goal>`.
+Alias accepted: `@waker-queue-setup <goal>`.
 Use this single `waker` skill for both modes; do not create or ask for a
 separate skill. The legacy `@waker <prompt>` single-task flow below stays
 unchanged.
@@ -222,16 +226,16 @@ unchanged.
 
 `@waker queue setup` must work without the user crafting a Waker prompt:
 
-- `@waker queue setup <goal>` ? new plan from a plain-language goal.
-- `@waker queue setup <plan-file>` ? read that file; a natural-language plan
+- `@waker queue setup <goal>` — new plan from a plain-language goal.
+- `@waker queue setup <plan-file>` — read that file; a natural-language plan
   (`docs/night-plan.md`, etc.) is converted by Architect mode, while an
   existing `docs/night-queue.yaml` is imported/prepared directly.
-- `@waker queue setup` (zero-arg, no prompt/goal/plan) ? **ALWAYS ASK BACK
+- `@waker queue setup` (zero-arg, no prompt/goal/plan) — **ALWAYS ASK BACK
   FIRST**; never silently pick, convert, prepare, or run a plan from the
   chatbox or disk. Only inspect candidates to phrase one clear question:
   1. If the chatbox has an explicit finalized plan/handoff or candidate file(s),
      restate which plan was found (path/title/summary) and ask one confirmation:
-     `D?ng plan n?y? (ok / file kh?c / m? t? m?c ti?u m?i)`. Wait for the reply
+     `Use this plan? (ok / other file / describe a new goal)`. Wait for the reply
      before Architect/prepare.
   2. If no plan exists, run the guided Grill-Me: ask for the goal and missing
      blocking info in normal language (at most 3 questions); never demand a
@@ -278,10 +282,10 @@ ask; never guess from old chat history:
 3. Failure policy: default `stop_on_failure: true`; do you want continue
    (`on_failure: continue` / `--continue-on-failure`) instead?
 
-If the user does not specify or says "tùy"/"whatever", propose safe defaults
-from `.waker/night-rules.yaml` and show them in the approval table. Never
-promise exact cost before the run: if the provider does not report cost, record
-`unknown/0`.
+If the user does not specify or says "whatever"/"up to you", propose safe
+defaults from `.waker/night-rules.yaml` and show them in the approval table.
+Never promise exact cost before the run: if the provider does not report cost,
+record `unknown/0`.
 
 ### Architect mode
 
@@ -310,8 +314,8 @@ budget, max cost/job, total cost cap, window, failure policy, and lint status
 (`ready` / `needs_input`). Do **not** auto-arm or run while any job is
 `needs_input` or before explicit approval.
 
-Ask exactly one question: `Chạy qua đêm? (ok / sửa)`.
-Only `ok`, `1`, or `chạy` counts as approval; anything else is feedback.
+Ask exactly one question: `Run overnight? (ok / edit)`.
+Only `ok`, `1`, or `yes` counts as approval; anything else is feedback.
 
 When approved, arm and start detached:
 ```bash
@@ -327,9 +331,9 @@ waker queue status --repo .
 waker queue report --morning --repo .
 ```
 
-If the user edits the plan in natural language: edit the queue source ->
-`waker queue prepare --repo .` -> print the new approval table -> ask
-`Chạy qua đêm? (ok / sửa)` again.
+If the user edits the plan in natural language: edit the queue source →
+`waker queue prepare --repo .` → print the new approval table → ask
+`Run overnight? (ok / edit)` again.
 
 ### `@waker queue go` (prepared + armed queue)
 
@@ -352,9 +356,12 @@ Read the real state first with `waker queue status --repo .`:
 queue/night** (`Waker All-Nighter`, running `waker queue watch`) and reuses
 that single window for every job and phase. Never open one per job/sub-phase;
 marker dedupe (`.waker/queue/watch.window`) reuses an already-open window.
-On headless or non-Windows environments, skip the window and print the
-fallback `waker queue watch --repo .` / `waker queue watch --repo . --mini`
-command instead.
+On an interactive Windows desktop it is now **enabled by default** for
+`waker start`, `waker queue run` and `waker queue resume`; pass
+`--no-watch-window` (or set `WAKER_NO_UI=1` / `CI=1`) to opt out, and keep
+`--watch-window` to force it. On headless or non-Windows environments, skip
+the window and print the fallback `waker queue watch --repo .` /
+`waker queue watch --repo . --mini` command instead.
 
 ### Other queue commands
 
@@ -365,6 +372,9 @@ command instead.
   calls `waker queue retry <id> --repo .`; report the real resulting state.
 - Auto-resume uses detached `waker start --resume <run_id> --detach`; never use
   foreground `waker resume` for auto-resume.
+- Resume preserves the run's existing `max_kicks` cap; it never accumulates
+  extra kicks. Only an explicit `--max-kicks N` raises the cap.
+- All profiles (`small`, `medium`, `large`, `overnight`) default to 15 kicks.
 
 ### Safety
 

@@ -2,6 +2,110 @@
 
 All notable changes to `waker-ai`.
 
+## v2.4.0 - 2026-12-20
+
+**Night Queue, All-Nighter UI with auto-open, Gemini/generic queue workers,
+unified 15-kick profiles, non-accumulating resume, and English-first docs/skills.**
+
+### Added
+
+- **Night Queue (`waker queue ...`)** — plan and run a supervised queue of jobs
+  from chat or CLI:
+  - `import`, `add`, `prepare`, `list`, `arm` (`--all` or `--ready-only`),
+    `run`, `status`, `watch`, `report --morning`, `stop`, `pause`, `resume`,
+    `retry <id>`.
+  - Sequential one-job-at-a-time execution, one job = one contract = one
+    run/session, repo lock, `depends_on` ordering, frozen armed manifest
+    (`.waker/queue/manifest.yaml` + `spec_hash`), night window enforcement, and
+    per-job cost caps plus a total queue cost cap.
+  - Night rules (`.waker/night-rules.yaml`): mandatory explicit phases (no
+    auto-wrap), max 3 tasks/phase, 15–30m phase budget, max 12 tasks per
+    default contract, real `scope` + `verify` on every task.
+  - Default failure policy `stop_on_failure: true`; terminal failures
+    (`BREAKER`, `TIMEOUT`, `SUSPECT_TEST`, ...) are never auto-retried.
+  - Interrupted auto-resume for crash/reboot: detached
+    `waker start --resume <run_id> --detach`, default max 2 resumes
+    (`max_auto_resumes: 2`), then queue pauses with reason `interrupted`.
+  - Audit trail in `.waker/queue/state.json`, `.waker/queue/events.jsonl`, and
+    `.waker/queue/report.md`.
+- **All-Nighter UI (`waker queue watch`)** — read-only Cyber-Deck queue board
+  with one laser-beam border animation (active only while the queue is
+  running and the daemon is alive), queue header, night ladder, event feed, and
+  active run/phase/task telemetry. Supports `--mini`, `--no-fx`, `--window`,
+  and `--hold`.
+- **Single auto-opening window** — on an interactive Windows desktop,
+  `waker queue run`, `waker queue resume`, and `waker start` now open the watch
+  window automatically by default. One All-Nighter window covers the entire
+  queue/night (marker dedupe in `.waker/queue/watch.window`; never one per
+  job/phase). Opt out with `--no-watch-window`, `WAKER_NO_UI=1`, or `CI=1`;
+  `--watch-window` forces it; headless/non-Windows falls back to printed
+  commands.
+- **Chat-first Night Queue skill** — `@waker queue setup <goal|plan-file>` and
+  `@waker queue go`:
+  - Zero-arg `@waker queue setup` always asks back first, even when a plan
+    looks complete; zero questions are allowed only for explicit input whose
+    agent review finds no unresolved doubt.
+  - Planning handoff block (`<!-- waker:handoff -->` with `Plan:` / `Next:`),
+    guided Grill-Me for cost cap, window/phase budget, and failure policy.
+  - Explicit approval gate `Run overnight? (ok / edit)` accepting only `ok`,
+    `1`, or `yes`; `@waker queue go` only starts an already prepared + armed
+    queue and never auto-arms or bypasses approval.
+- **Gemini/generic queue workers** — new `agent_command` on queue settings
+  (default) and per job, passed through as `--agent <agent_command>` to the
+  generic/T2 adapter. Documented example: `gemini -p {prompt}`; cost may be
+  unmeasured (`0`/unknown).
+- **Stable legacy baseline keys** — metric rules `SLOP003/004/005/008` now use
+  message-independent baseline keys so old legacy debt is not re-reported as
+  new blockers after file edits; new files/symbols and non-metric/security
+  rules still match by message identity.
+- **English-first product surface** — README, `docs/NIGHT_QUEUE_RUNBOOK.md`,
+  `docs/release-v2.4.0.md`, chatbox skill templates (OpenCode / Claude /
+  Gemini / generic + `.opencode` mirror), queue report text, and approval
+  prompts are English.
+
+### Changed
+
+- **Unified kick cap: 15** — all timeout profiles now default to `max_kicks=15`
+  (`small`, `medium`, `large`, `overnight`), replacing 3/5/8/12–20.
+- **Resume no longer accumulates kicks** — `waker run --resume` and queue
+  auto-resume without an explicit `--max-kicks` preserve the run's existing
+  cap instead of adding another generation of kicks. Only explicit
+  `--max-kicks N` raises the cap. Queue `retry <id>` starts a fresh attempt with
+  a fresh 15-kick cap.
+- Queue setup/arm now pass `max_kicks` per job when explicitly set; normal new
+  jobs receive a fresh per-job cap (no cross-job accumulation).
+
+### Fixed
+
+- Legacy metric baseline keys are stable across message/line/number edits
+  (`src/waker/gate/baseline.py`), eliminating false new-error blockers on old
+  debt.
+- Queue report "next night" line is now English
+  (`N job(s) armed for the next night.`).
+
+### Included from v2.3.2 (unreleased until v2.4.0)
+
+- **Test config integrity:** test configuration files (`pyproject.toml`,
+  `pytest.ini`, `tox.ini`, `setup.cfg`, `**/conftest.py`,
+  `**/sitecustomize.py`) are hashed separately from test source; new
+  `--test-globs` and `--test-config-globs` flags.
+- **Daemon authentication:** `waker serve` refuses non-loopback binds without
+  a bearer token (`--token` or `WAKER_DAEMON_TOKEN`).
+- **Explicit checkpoint modes:** `--checkpoint auto|off|required`.
+- **Contract tamper diagnosis:** changing the frozen contract file produces
+  `CONTRACT_TAMPER` (exit code 8).
+
+### Verification
+
+- Full pytest suite: **571 passed, 2 skipped, 0 failed** (573 collected);
+  skips are `tests/test_live_opencode.py` (opt-in `WAKER_LIVE_TEST=1`) and
+  `tests/test_queue_store.py` symlink test (symlink creation not permitted).
+- `python -m build`: `waker_ai-2.4.0.tar.gz` + `waker_ai-2.4.0-py3-none-any.whl`.
+- `twine check dist/waker_ai-2.4.0*`: both artifacts PASSED.
+- Clean-venv wheel smoke test: `waker 2.4.0`, `waker queue --help`,
+  `waker queue watch --mini` exit 0, all four skill templates packaged.
+- Self-dogfood verifier `scripts/dogfood_verify.py j1|j2|j3|j4`: OK.
+
 ## v2.3.2 - 2026-12-04
 
 **Integrity hardening: test-config protection, daemon auth, explicit checkpoints, and contract tamper diagnosis.**

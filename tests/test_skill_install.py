@@ -75,8 +75,8 @@ def test_skill_templates_include_synced_night_queue_section():
         assert marker in text
         section = text[text.index(marker) :]
         sections.append(section)
-        assert "@waker queue setup <mục tiêu>" in section
-        assert "@waker-queue-setup <mục tiêu>" in section
+        assert "@waker queue setup <goal>" in section
+        assert "@waker-queue-setup <goal>" in section
         assert "Plan handoff & zero-arg mode" in section
         assert "@waker queue setup` (zero-arg, no prompt/goal/plan)" in section
         assert "without the user crafting a Waker prompt" in section
@@ -108,8 +108,10 @@ def test_skill_templates_include_synced_night_queue_section():
         assert "stop_on_failure" in section
         assert "--continue-on-failure" in section
         assert "needs_input" in section
-        assert "Chạy qua đêm? (ok / sửa)" in section
-        assert "Only `ok`, `1`, or `chạy` counts as approval" in section
+        assert "Run overnight? (ok / edit)" in section
+        assert "Only `ok`, `1`, or `yes` counts as approval" in section
+        assert "enabled by default" in section
+        assert "--no-watch-window" in section
         assert "docs/night-queue.yaml" in section
         assert "waker queue import --file docs/night-queue.yaml --repo ." in section
         assert "waker queue prepare --repo ." in section

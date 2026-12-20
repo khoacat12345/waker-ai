@@ -1942,7 +1942,7 @@ def render_queue_report_md(payload: Mapping[str, Any]) -> str:
         ),
         f"- Armed for next night: {payload.get('armed_remaining', 0)} job(s)",
         "- Next night: "
-        f"còn {payload.get('armed_remaining', 0)} job armed cho đêm sau.",
+        f"{payload.get('armed_remaining', 0)} job(s) armed for the next night.",
         "",
         "## Jobs",
         "",

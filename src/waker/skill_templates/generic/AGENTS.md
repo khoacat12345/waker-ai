@@ -24,8 +24,8 @@ When the user says "use waker", "watch this", or "finish it":
 
 ## Night Queue (`@waker queue ...`)
 
-Canonical trigger: `@waker queue setup <mục tiêu>`.
-Alias accepted: `@waker-queue-setup <mục tiêu>`.
+Canonical trigger: `@waker queue setup <goal>`.
+Alias accepted: `@waker-queue-setup <goal>`.
 Use this single `waker` skill for both modes; do not create or ask for a
 separate skill. The legacy `@waker <prompt>` single-task flow below stays
 unchanged.
@@ -34,16 +34,16 @@ unchanged.
 
 `@waker queue setup` must work without the user crafting a Waker prompt:
 
-- `@waker queue setup <goal>` ? new plan from a plain-language goal.
-- `@waker queue setup <plan-file>` ? read that file; a natural-language plan
+- `@waker queue setup <goal>` — new plan from a plain-language goal.
+- `@waker queue setup <plan-file>` — read that file; a natural-language plan
   (`docs/night-plan.md`, etc.) is converted by Architect mode, while an
   existing `docs/night-queue.yaml` is imported/prepared directly.
-- `@waker queue setup` (zero-arg, no prompt/goal/plan) ? **ALWAYS ASK BACK
+- `@waker queue setup` (zero-arg, no prompt/goal/plan) — **ALWAYS ASK BACK
   FIRST**; never silently pick, convert, prepare, or run a plan from the
   chatbox or disk. Only inspect candidates to phrase one clear question:
   1. If the chatbox has an explicit finalized plan/handoff or candidate file(s),
      restate which plan was found (path/title/summary) and ask one confirmation:
-     `D?ng plan n?y? (ok / file kh?c / m? t? m?c ti?u m?i)`. Wait for the reply
+     `Use this plan? (ok / other file / describe a new goal)`. Wait for the reply
      before Architect/prepare.
   2. If no plan exists, run the guided Grill-Me: ask for the goal and missing
      blocking info in normal language (at most 3 questions); never demand a
@@ -90,10 +90,10 @@ ask; never guess from old chat history:
 3. Failure policy: default `stop_on_failure: true`; do you want continue
    (`on_failure: continue` / `--continue-on-failure`) instead?
 
-If the user does not specify or says "tùy"/"whatever", propose safe defaults
-from `.waker/night-rules.yaml` and show them in the approval table. Never
-promise exact cost before the run: if the provider does not report cost, record
-`unknown/0`.
+If the user does not specify or says "whatever"/"up to you", propose safe
+defaults from `.waker/night-rules.yaml` and show them in the approval table.
+Never promise exact cost before the run: if the provider does not report cost,
+record `unknown/0`.
 
 ### Architect mode
 
@@ -122,8 +122,8 @@ budget, max cost/job, total cost cap, window, failure policy, and lint status
 (`ready` / `needs_input`). Do **not** auto-arm or run while any job is
 `needs_input` or before explicit approval.
 
-Ask exactly one question: `Chạy qua đêm? (ok / sửa)`.
-Only `ok`, `1`, or `chạy` counts as approval; anything else is feedback.
+Ask exactly one question: `Run overnight? (ok / edit)`.
+Only `ok`, `1`, or `yes` counts as approval; anything else is feedback.
 
 When approved, arm and start detached:
 ```bash
@@ -139,9 +139,9 @@ waker queue status --repo .
 waker queue report --morning --repo .
 ```
 
-If the user edits the plan in natural language: edit the queue source ->
-`waker queue prepare --repo .` -> print the new approval table -> ask
-`Chạy qua đêm? (ok / sửa)` again.
+If the user edits the plan in natural language: edit the queue source →
+`waker queue prepare --repo .` → print the new approval table → ask
+`Run overnight? (ok / edit)` again.
 
 ### `@waker queue go` (prepared + armed queue)
 
@@ -164,9 +164,12 @@ Read the real state first with `waker queue status --repo .`:
 queue/night** (`Waker All-Nighter`, running `waker queue watch`) and reuses
 that single window for every job and phase. Never open one per job/sub-phase;
 marker dedupe (`.waker/queue/watch.window`) reuses an already-open window.
-On headless or non-Windows environments, skip the window and print the
-fallback `waker queue watch --repo .` / `waker queue watch --repo . --mini`
-command instead.
+On an interactive Windows desktop it is now **enabled by default** for
+`waker start`, `waker queue run` and `waker queue resume`; pass
+`--no-watch-window` (or set `WAKER_NO_UI=1` / `CI=1`) to opt out, and keep
+`--watch-window` to force it. On headless or non-Windows environments, skip
+the window and print the fallback `waker queue watch --repo .` /
+`waker queue watch --repo . --mini` command instead.
 
 ### Other queue commands
 
@@ -177,6 +180,9 @@ command instead.
   calls `waker queue retry <id> --repo .`; report the real resulting state.
 - Auto-resume uses detached `waker start --resume <run_id> --detach`; never use
   foreground `waker resume` for auto-resume.
+- Resume preserves the run's existing `max_kicks` cap; it never accumulates
+  extra kicks. Only an explicit `--max-kicks N` raises the cap.
+- All profiles (`small`, `medium`, `large`, `overnight`) default to 15 kicks.
 
 ### Safety
 

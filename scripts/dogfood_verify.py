@@ -45,7 +45,7 @@ def check_j1() -> None:
     required = [
         "@waker queue setup",
         "ALWAYS ASK BACK",
-        "Chạy qua đêm",
+        "Run overnight?",
         "queue arm",
         "queue watch",
         "--watch-window",

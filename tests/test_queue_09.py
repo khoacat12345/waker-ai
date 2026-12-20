@@ -586,7 +586,7 @@ def test_window_ends_after_job_pauses_and_next_night_resumes(
     events = load_events(repo)
     assert any(event.get("event") == "queue.window_ended" for event in events)
     report = queue_paths(repo).report_file.read_text(encoding="utf-8")
-    assert "còn 1 job armed cho đêm sau" in report
+    assert "1 job(s) armed for the next night" in report
 
     # Next night: resume continues the remaining armed job.
     clock2 = Clock(2026, 12, 19, 23, 5)
