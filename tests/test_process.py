@@ -57,3 +57,47 @@ def test_output_is_streamed(repo: Path):
 
 def test_kill_tree_on_missing_pid_is_safe():
     kill_tree(999_999_999)  # must not raise
+
+
+def test_kill_tree_posix_does_not_kill_caller_process_group(monkeypatch):
+    from waker import process
+
+    calls: list[tuple[str, int]] = []
+
+    class FakeOS:
+        name = "posix"
+
+        @staticmethod
+        def getpgid(pid: int) -> int:
+            return 4242
+
+        @staticmethod
+        def getpgrp() -> int:
+            return 4242
+
+        @staticmethod
+        def killpg(pgid: int, sig: int) -> None:
+            calls.append(("pgid", pgid))
+
+        @staticmethod
+        def kill(pid: int, sig: int) -> None:
+            calls.append(("pid", pid))
+
+    monkeypatch.setattr(process, "os", FakeOS())
+    process.kill_tree(1234)
+    assert calls == [("pid", 1234)]
+
+    calls.clear()
+
+    class LeaderOS(FakeOS):
+        @staticmethod
+        def getpgid(pid: int) -> int:
+            return pid
+
+        @staticmethod
+        def getpgrp() -> int:
+            return 1
+
+    monkeypatch.setattr(process, "os", LeaderOS())
+    process.kill_tree(1234)
+    assert calls == [("pgid", 1234)]

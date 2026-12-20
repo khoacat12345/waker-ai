@@ -50,6 +50,14 @@ def test_html_contains_progress_tasks_and_escaping():
     assert "$0.0123" in html
 
 
+def test_history_rows_renders_empty_dashes():
+    from waker.dashboard import _history_rows
+
+    html = _history_rows([{"kick": 1, "label": "SLOP"}, {}])
+    assert "SLOP" in html
+    assert "\u2014" in html
+
+
 def test_write_static(tmp_path: Path, repo: Path):
     paths = RunPaths(repo, "dash1")
     state = make_state([Task(id="T1", desc="Auth", scope=["src/**"])])

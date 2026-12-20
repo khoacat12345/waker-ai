@@ -77,12 +77,24 @@ def kill_tree(pid: int, job: WinJob | None = None) -> None:
         )
         return
     try:
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+        pgid = os.getpgid(pid)
+    except OSError:
+        pgid = None
+    own_pgid = os.getpgrp()
+    sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+    # Only signal a process group when the target is its own group leader
+    # (detached workers use start_new_session=True). Otherwise kill just the
+    # pid so we never take down the caller's process group (e.g. tests/runner).
+    if pgid is not None and pgid == pid and pgid != own_pgid:
         try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
+            os.killpg(pgid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
             pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
 
 
 def _popen_flags() -> int:

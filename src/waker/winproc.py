@@ -38,9 +38,17 @@ def pid_alive(pid: int) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    # On Linux, a zombie still answers kill(pid, 0); treat it as dead.
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+            stat = fh.read()
+        if ") " in stat and stat.rsplit(") ", 1)[1][:1] == "Z":
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def run(*args, **kwargs):  # type: ignore[no-untyped-def]

@@ -81,10 +81,11 @@ def _task_row(task: Task, record: dict[str, Any]) -> str:
 
 
 def _history_rows(history: list[dict[str, Any]] | None) -> str:
+    dash = "\u2014"
     return "".join(
         f"<tr><td>{_esc(item.get('kick'))}</td><td><b>{_esc(item.get('label'))}</b></td>"
-        f"<td>{_esc(item.get('task_done', '\u2014'))}/{_esc(item.get('total', '\u2014'))}</td>"
-        f"<td>{_esc(item.get('test_exit', '\u2014'))}</td></tr>"
+        f"<td>{_esc(item.get('task_done', dash))}/{_esc(item.get('total', dash))}</td>"
+        f"<td>{_esc(item.get('test_exit', dash))}</td></tr>"
         for item in (history or [])[-12:][::-1]
     )
 

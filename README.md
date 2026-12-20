@@ -1106,15 +1106,18 @@ script lives in [`docs/demo-45s.md`](docs/demo-45s.md).
 
 Full design and decision log: [`plan.md`](plan.md).
 Night Queue runbook: [`docs/NIGHT_QUEUE_RUNBOOK.md`](docs/NIGHT_QUEUE_RUNBOOK.md).
-Release notes: [`docs/release-v2.4.0.md`](docs/release-v2.4.0.md) and
-[`docs/release-v2.4.1.md`](docs/release-v2.4.1.md).
+Release notes: [`docs/release-v2.4.0.md`](docs/release-v2.4.0.md),
+[`docs/release-v2.4.1.md`](docs/release-v2.4.1.md), and
+[`docs/release-v2.4.2.md`](docs/release-v2.4.2.md).
 Phase reports: `.waker/runs/phase1_report.md`, `phase2_report.md`, `phase3_report.md`.
 
 ## Status
 
-**v2.4.1 — documentation patch** — republishes the complete end-to-end
-"How to use Waker from start to finish" README walkthrough (no runtime code
-changes from v2.4.0). **v2.4.0 — Night Queue & All-Nighter UI** — chat-first
+**v2.4.2 — cross-platform CI patch** — fixes Python 3.11 f-string syntax in
+the dashboard history renderer, makes POSIX `kill_tree` safe for the caller's
+process group, and treats Linux zombie processes as dead so queue monitoring
+never hangs (plus the v2.4.1 README walkthrough). **v2.4.0 — Night Queue &
+All-Nighter UI** — chat-first
 overnight queue, single auto-opening All-Nighter Cyber-Deck window,
 Gemini/generic queue worker support, unified 15-kick profiles with
 non-accumulating resume, stable legacy baseline keys, English-first
@@ -1134,7 +1137,7 @@ Maturity:
 - **Integrity guards** — test-config hashing, daemon bearer auth,
   `--checkpoint auto|off|required`, and `CONTRACT_TAMPER` exit code 8.
 
-PyPI: **v2.4.1 is the current release** of this repository.
+PyPI: **v2.4.2 is the current release** of this repository.
 
 ## License
 

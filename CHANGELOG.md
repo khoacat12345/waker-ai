@@ -2,6 +2,46 @@
 
 All notable changes to `waker-ai`.
 
+## v2.4.2 - 2026-12-20
+
+**Cross-platform CI patch: Python 3.11 syntax compatibility and safe POSIX process killing.**
+
+### Fixed
+
+- **Python 3.11 compatibility in dashboard history rendering** — removed
+  backslash escapes from f-string expressions in `src/waker/dashboard.py`
+  (`_history_rows` now uses a local dash variable), which caused
+  `SyntaxError: f-string expression part cannot include a backslash` on
+  Python 3.11 during collection (Ubuntu/Windows py3.11 CI jobs).
+- **POSIX `kill_tree` no longer kills the caller's process group** — on Linux
+  and macOS it only signals a process group when the target pid is that group's
+  own leader (detached workers); otherwise it kills just the target pid. This
+  prevents queue stop/fallback paths from taking down the supervisor/test
+  runner process group.
+- **Linux zombie detection** — `winproc.pid_alive` now treats zombie processes
+  (`/proc/<pid>/stat` state `Z`) as dead so queue monitoring does not wait on
+  already-exited workers.
+- Added regression tests for dashboard history rendering and POSIX
+  process-group safety; verified py3.11 f-string hazards are zero across
+  `src/` and `tests/`.
+
+### Changed
+
+- Version bump to `2.4.2`; README/status and release notes updated.
+- Rebuilt and published to GitHub/PyPI so CI badge and package reflect fixes.
+
+### Verification
+
+- Targeted tests (`test_process`, `test_dashboard`, `test_winproc`,
+  `test_queue_09`, `test_queue_reconcile`, `test_queue_store`, `test_ui_queue`):
+  PASSED.
+- `python -m build`: `waker_ai-2.4.2.tar.gz` + `waker_ai-2.4.2-py3-none-any.whl`.
+- `twine check dist/waker_ai-2.4.2*`: both artifacts PASSED.
+- Clean-venv wheel smoke test: `waker --version` → `waker 2.4.2`,
+  `waker queue watch --mini` exit 0.
+- GitHub Actions `tests` matrix (Ubuntu/Windows × Python 3.11/3.12) and
+  `publish` workflow verified after push.
+
 ## v2.4.1 - 2026-12-20
 
 **Documentation patch: complete end-to-end README walkthrough, PyPI metadata refresh.**
